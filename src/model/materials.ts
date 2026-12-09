@@ -1,6 +1,21 @@
 import type { Material } from './types';
 
+export const VOID_MATERIAL_ID = 'Void';
+
 export const DEFAULT_MATERIALS: Material[] = [
+  {
+    id: VOID_MATERIAL_ID,
+    name: 'Void (Empty Cavity)',
+    isVoid: true,
+    density: 0,
+    strength: 0,
+    ductility: 0,
+    tntEquivalent: 0,
+    detonationVelocity: 0,
+    insensitivity: 1.0,
+    color: '#eef4f5',
+    hatch: 'void',
+  },
   {
     id: 'Steel_RHA',
     name: 'Hardened Steel',

@@ -1,4 +1,11 @@
-import type { AmmoDesign, PropulsionStage, WarheadLayer } from './types';
+import { VOID_MATERIAL_ID } from './materials';
+import type {
+  AmmoDesign,
+  LinerWarheadLayer,
+  PropulsionStage,
+  SolidWarheadLayer,
+  WarheadLayer,
+} from './types';
 
 export interface ProfilePoint {
   z: number; // mm, +z toward tip, -z toward breech
@@ -13,6 +20,29 @@ export interface DiagnosticMessage {
   params?: Record<string, string | number>;
 }
 
+export interface ComputedSolidLayer {
+  kind: 'solid';
+  layerIndex: number;
+  layer: SolidWarheadLayer;
+  profile: ProfilePoint[];
+  isVoid: boolean;
+}
+
+export interface ComputedLinerLayer {
+  kind: 'liner';
+  layerIndex: number;
+  layer: LinerWarheadLayer;
+  /** Upper half of outer surface (apex -> mouth) */
+  outerCurve: ProfilePoint[];
+  /** Upper half of inner surface (inner apex -> inner mouth), empty if solid plug */
+  innerCurve: ProfilePoint[];
+  /** Closed upper-half profile of hollow interior cone for Void fill */
+  innerVoidProfile: ProfilePoint[];
+  isVoid: boolean;
+}
+
+export type ComputedWarheadLayer = ComputedSolidLayer | ComputedLinerLayer;
+
 export interface ComputedPropulsionStage {
   index: number;
   stage: PropulsionStage;
@@ -20,7 +50,6 @@ export interface ComputedPropulsionStage {
   zRear: number; // toward breech (-z)
   radius: number;
   renderMode: 'rocket' | 'bag_charge' | 'cased';
-  /** Only populated when renderMode === 'cased' */
   casedProfile?: ProfilePoint[];
   shoulderAngleDeg?: number;
   neckLength?: number;
@@ -28,17 +57,13 @@ export interface ComputedPropulsionStage {
 }
 
 export interface ComputedGeometry {
-  warheadProfiles: {
-    shell: ProfilePoint[];
-    core: ProfilePoint[];
-    filling: ProfilePoint[];
-    outerContour: ProfilePoint[];
-  };
+  warheadLayers: ComputedWarheadLayer[];
+  outerContour: ProfilePoint[];
   propulsionStages: ComputedPropulsionStage[];
   bounds: {
-    zMin: number; // rearmost point (breech)
-    zMax: number; // frontmost point (tip)
-    rMax: number; // max radius across entire round
+    zMin: number;
+    zMax: number;
+    rMax: number;
   };
   summary: {
     totalLength: number;
@@ -51,21 +76,33 @@ export interface ComputedGeometry {
   diagnostics: DiagnosticMessage[];
 }
 
+export interface BeltValidationResult {
+  valid: boolean;
+  diagnostics: DiagnosticMessage[];
+  refWarheadMaxD: number;
+  refPropMaxD: number;
+  refPropLength: number;
+}
+
+export const MAX_WARHEAD_LAYERS = 10;
+
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
 }
 
-export function safeNonNeg(value: number): number {
-  if (!Number.isFinite(value) || value < 0) return 0;
-  return value;
+export function toIntMm(value: number, min = 0): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.round(value));
+}
+
+export function toSignedIntMm(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value);
 }
 
 /**
  * Maps UI shape s in [0, 1] to power exponent p in [1, 50].
- * s = 0 -> p = 1 (straight cone)
- * s = 0.45 -> p ~ 1.79 (ogive)
- * s = 1 -> p = 50 (near-flat blunt)
  * Always safe against division by zero.
  */
 export function headShapeToPower(shape: number): number {
@@ -73,24 +110,30 @@ export function headShapeToPower(shape: number): number {
   return 1 / (1 - 0.98 * s);
 }
 
-export function layerEndZ(layer: WarheadLayer): number {
-  return (
-    (Number.isFinite(layer.start) ? layer.start : 0) +
-    safeNonNeg(layer.tail.length) +
-    safeNonNeg(layer.body.length) +
-    safeNonNeg(layer.head.length)
-  );
+export function layerBoundsZ(layer: WarheadLayer): { start: number; end: number; maxD: number } {
+  const start = toSignedIntMm(layer.start);
+  if (layer.kind === 'liner') {
+    const depth = toIntMm(layer.depth, 0);
+    const maxD = toIntMm(layer.diameter, 0);
+    return { start, end: start + depth, maxD };
+  }
+  const len =
+    toIntMm(layer.tail.length, 0) +
+    toIntMm(layer.body.length, 0) +
+    toIntMm(layer.head.length, 0);
+  const maxD = toIntMm(layer.body.diameter, 0);
+  return { start, end: start + len, maxD };
 }
 
-export function layerRadiusAt(layer: WarheadLayer, z: number): number {
+export function solidLayerRadiusAt(layer: SolidWarheadLayer, z: number): number {
   if (!layer.enabled) return 0;
-  const R = safeNonNeg(layer.body.diameter) / 2;
+  const R = toIntMm(layer.body.diameter, 0) / 2;
   if (R <= 0) return 0;
 
-  const z0 = Number.isFinite(layer.start) ? layer.start : 0;
-  const tailL = safeNonNeg(layer.tail.length);
-  const bodyL = safeNonNeg(layer.body.length);
-  const headL = safeNonNeg(layer.head.length);
+  const z0 = toSignedIntMm(layer.start);
+  const tailL = toIntMm(layer.tail.length, 0);
+  const bodyL = toIntMm(layer.body.length, 0);
+  const headL = toIntMm(layer.head.length, 0);
 
   const z1 = z0 + tailL;
   const z2 = z1 + bodyL;
@@ -103,27 +146,41 @@ export function layerRadiusAt(layer: WarheadLayer, z: number): number {
     const t = clamp((z - z0) / tailL, 0, 1);
     return R * (k + (1 - k) * t);
   }
-
-  if (z <= z2) {
-    return R;
-  }
-
+  if (z <= z2) return R;
   if (headL > 0 && z <= z3) {
     const p = headShapeToPower(layer.head.shape);
     const u = clamp((z - z2) / headL, 0, 1);
     return R * (1 - Math.pow(u, p));
   }
-
   return 0;
 }
 
-export function sampleLayerProfile(layer: WarheadLayer, headSteps = 40): ProfilePoint[] {
+export function linerOuterRadiusAt(layer: LinerWarheadLayer, z: number): number {
+  if (!layer.enabled) return 0;
+  const R = toIntMm(layer.diameter, 0) / 2;
+  const depth = toIntMm(layer.depth, 0);
+  if (R <= 0 || depth <= 0) return 0;
+
+  const z0 = toSignedIntMm(layer.start);
+  const z1 = z0 + depth;
+  if (z < z0 || z > z1) return 0;
+
+  const u = clamp((z - z0) / depth, 0, 1);
+  if (u <= 0) return 0;
+  if (u >= 1) return R;
+
+  const n = clamp(layer.shape, 0.4, 2.5);
+  const term = Math.max(0, 1 - Math.pow(1 - u, n));
+  return R * Math.pow(term, 1 / n);
+}
+
+export function sampleSolidProfile(layer: SolidWarheadLayer, headSteps = 40): ProfilePoint[] {
   if (!layer.enabled) return [];
-  const R = safeNonNeg(layer.body.diameter) / 2;
-  const z0 = Number.isFinite(layer.start) ? layer.start : 0;
-  const tailL = safeNonNeg(layer.tail.length);
-  const bodyL = safeNonNeg(layer.body.length);
-  const headL = safeNonNeg(layer.head.length);
+  const R = toIntMm(layer.body.diameter, 0) / 2;
+  const z0 = toSignedIntMm(layer.start);
+  const tailL = toIntMm(layer.tail.length, 0);
+  const bodyL = toIntMm(layer.body.length, 0);
+  const headL = toIntMm(layer.head.length, 0);
 
   if (R <= 0 || tailL + bodyL + headL <= 0) return [];
 
@@ -132,9 +189,7 @@ export function sampleLayerProfile(layer: WarheadLayer, headSteps = 40): Profile
   const z2 = z1 + bodyL;
   const z3 = z2 + headL;
 
-  // Rear face on centerline
   points.push({ z: z0, r: 0 });
-
   if (tailL > 0) {
     const k = clamp(layer.tail.shape, 0.6, 1.0);
     points.push({ z: z0, r: R * k });
@@ -156,35 +211,145 @@ export function sampleLayerProfile(layer: WarheadLayer, headSteps = 40): Profile
       points.push({ z, r });
     }
   } else {
-    // Flat front face
     points.push({ z: z3, r: 0 });
   }
 
   return points;
 }
 
+/**
+ * Samples superellipse liner outer curve and normal-offset inner curve.
+ * r(u) = R * (1 - (1 - u)^n)^(1/n), u in [0, 1], apex at start, mouth at start + depth.
+ */
+export function sampleLinerCurves(
+  layer: LinerWarheadLayer,
+  steps = 48,
+): { outerCurve: ProfilePoint[]; innerCurve: ProfilePoint[]; innerVoidProfile: ProfilePoint[] } {
+  const R = toIntMm(layer.diameter, 0) / 2;
+  const depth = toIntMm(layer.depth, 0);
+  const thickness = toIntMm(layer.thickness, 1);
+  if (!layer.enabled || R <= 0 || depth <= 0) {
+    return { outerCurve: [], innerCurve: [], innerVoidProfile: [] };
+  }
+
+  const z0 = toSignedIntMm(layer.start);
+  const z1 = z0 + depth;
+  const n = clamp(layer.shape, 0.4, 2.5);
+
+  const outerCurve: ProfilePoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = z0 + u * depth;
+    const r =
+      i === 0 ? 0 : i === steps ? R : R * Math.pow(Math.max(0, 1 - Math.pow(1 - u, n)), 1 / n);
+    outerCurve.push({ z, r });
+  }
+
+  // Compute raw normal-offset inner points pointing into the cone (+z, -r)
+  const rawInner: ProfilePoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const prev = outerCurve[Math.max(0, i - 1)];
+    const next = outerCurve[Math.min(steps, i + 1)];
+    const dz = next.z - prev.z;
+    const dr = next.r - prev.r;
+    const len = Math.hypot(dz, dr);
+    const nz = len > 1e-9 ? dr / len : 1;
+    const nr = len > 1e-9 ? -dz / len : 0;
+    rawInner.push({
+      z: outerCurve[i].z + thickness * nz,
+      r: outerCurve[i].r + thickness * nr,
+    });
+  }
+
+  // Clip rawInner to { r >= 0 }
+  const clippedR: ProfilePoint[] = [];
+  for (let i = 0; i < rawInner.length; i++) {
+    const curr = rawInner[i];
+    if (i > 0) {
+      const prev = rawInner[i - 1];
+      if ((prev.r < 0 && curr.r >= 0) || (prev.r >= 0 && curr.r < 0)) {
+        const denom = curr.r - prev.r;
+        const frac = Math.abs(denom) > 1e-9 ? (0 - prev.r) / denom : 0;
+        clippedR.push({
+          z: prev.z + frac * (curr.z - prev.z),
+          r: 0,
+        });
+      }
+    }
+    if (curr.r >= 0) {
+      clippedR.push(curr);
+    }
+  }
+
+  // Clip clippedR to { z <= z1 }
+  const innerCurve: ProfilePoint[] = [];
+  for (let i = 0; i < clippedR.length; i++) {
+    const curr = clippedR[i];
+    if (i > 0) {
+      const prev = clippedR[i - 1];
+      if ((prev.z <= z1 && curr.z > z1) || (prev.z > z1 && curr.z <= z1)) {
+        const denom = curr.z - prev.z;
+        const frac = Math.abs(denom) > 1e-9 ? (z1 - prev.z) / denom : 0;
+        innerCurve.push({
+          z: z1,
+          r: Math.max(0, prev.r + frac * (curr.r - prev.r)),
+        });
+      }
+    }
+    if (curr.z <= z1) {
+      innerCurve.push(curr);
+    }
+  }
+
+  // Ensure endpoints sit cleanly on r = 0 (apex) and z = z1 (mouth)
+  if (innerCurve.length < 2) {
+    return { outerCurve, innerCurve: [], innerVoidProfile: [] };
+  }
+
+  if (innerCurve[0].r > 0) {
+    innerCurve.unshift({ z: innerCurve[0].z, r: 0 });
+  }
+  const last = innerCurve[innerCurve.length - 1];
+  if (last.z < z1) {
+    innerCurve.push({ z: z1, r: Math.max(0, Math.min(R, last.r)) });
+  }
+
+  // Check if inner mouth radius is positive
+  const mouthR = innerCurve[innerCurve.length - 1].r;
+  if (mouthR <= 0.25) {
+    return { outerCurve, innerCurve: [], innerVoidProfile: [] };
+  }
+
+  const innerVoidProfile: ProfilePoint[] = [...innerCurve, { z: z1, r: 0 }];
+  return { outerCurve, innerCurve, innerVoidProfile };
+}
+
 function sampleOuterContour(
   layers: WarheadLayer[],
   zMin: number,
   zMax: number,
-  samples = 160,
+  samples = 180,
 ): ProfilePoint[] {
   if (zMax <= zMin) return [];
-  const enabled = layers.filter((l) => l.enabled && safeNonNeg(l.body.diameter) > 0);
-  if (enabled.length === 0) return [];
+  const active = layers.filter(
+    (l) => l.enabled && l.material !== VOID_MATERIAL_ID && layerBoundsZ(l).maxD > 0,
+  );
+  if (active.length === 0) return [];
 
-  // Collect critical z values so sharp corners are preserved
   const zSet = new Set<number>();
   for (let i = 0; i <= samples; i++) {
     zSet.add(zMin + ((zMax - zMin) * i) / samples);
   }
   const eps = 1e-4;
-  for (const l of enabled) {
-    const z0 = Number.isFinite(l.start) ? l.start : 0;
-    const z1 = z0 + safeNonNeg(l.tail.length);
-    const z2 = z1 + safeNonNeg(l.body.length);
-    const z3 = z2 + safeNonNeg(l.head.length);
-    for (const z of [z0 - eps, z0, z0 + eps, z1, z2, z3 - eps, z3, z3 + eps]) {
+  for (const l of active) {
+    const b = layerBoundsZ(l);
+    const pts = [b.start - eps, b.start, b.start + eps, b.end - eps, b.end, b.end + eps];
+    if (l.kind === 'solid') {
+      const z1 = b.start + toIntMm(l.tail.length, 0);
+      const z2 = z1 + toIntMm(l.body.length, 0);
+      pts.push(z1, z2);
+    }
+    for (const z of pts) {
       if (z >= zMin && z <= zMax) zSet.add(z);
     }
   }
@@ -192,8 +357,12 @@ function sampleOuterContour(
   const zs = Array.from(zSet).sort((a, b) => a - b);
   return zs.map((z) => {
     let r = 0;
-    for (const l of enabled) {
-      r = Math.max(r, layerRadiusAt(l, z));
+    for (const l of active) {
+      if (l.kind === 'solid') {
+        r = Math.max(r, solidLayerRadiusAt(l, z));
+      } else {
+        r = Math.max(r, linerOuterRadiusAt(l, z));
+      }
     }
     return { z, r };
   });
@@ -201,15 +370,53 @@ function sampleOuterContour(
 
 export function computeGeometry(design: AmmoDesign): ComputedGeometry {
   const diagnostics: DiagnosticMessage[] = [];
-  const { shell, core, filling } = design.warhead;
-  const allLayers = [shell, core, filling];
+  const warheadLayers: ComputedWarheadLayer[] = [];
 
-  const shellProfile = sampleLayerProfile(shell);
-  const coreProfile = sampleLayerProfile(core);
-  const fillingProfile = sampleLayerProfile(filling);
+  if (design.layers.length > MAX_WARHEAD_LAYERS) {
+    diagnostics.push({
+      severity: 'warning',
+      code: 'warn_max_layers',
+      params: { max: MAX_WARHEAD_LAYERS },
+    });
+  }
 
-  const enabledLayers = allLayers.filter((l) => l.enabled && safeNonNeg(l.body.diameter) > 0);
-  if (enabledLayers.length === 0) {
+  for (let i = 0; i < design.layers.length; i++) {
+    const l = design.layers[i];
+    if (!l.enabled) continue;
+    const isVoid = l.material === VOID_MATERIAL_ID;
+
+    if (l.kind === 'solid') {
+      const profile = sampleSolidProfile(l);
+      if (profile.length > 0) {
+        warheadLayers.push({
+          kind: 'solid',
+          layerIndex: i,
+          layer: l,
+          profile,
+          isVoid,
+        });
+      }
+    } else {
+      const { outerCurve, innerCurve, innerVoidProfile } = sampleLinerCurves(l);
+      if (outerCurve.length > 0) {
+        warheadLayers.push({
+          kind: 'liner',
+          layerIndex: i,
+          layer: l,
+          outerCurve,
+          innerCurve,
+          innerVoidProfile,
+          isVoid,
+        });
+      }
+    }
+  }
+
+  const nonVoidActive = design.layers.filter(
+    (l) => l.enabled && l.material !== VOID_MATERIAL_ID && layerBoundsZ(l).maxD > 0,
+  );
+
+  if (nonVoidActive.length === 0) {
     diagnostics.push({ severity: 'warning', code: 'warn_no_warhead_layer' });
   }
 
@@ -217,41 +424,38 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
   let warheadMaxZ = 0;
   let warheadMaxDiameter = 0;
 
-  if (enabledLayers.length > 0) {
-    warheadMinZ = Math.min(...enabledLayers.map((l) => (Number.isFinite(l.start) ? l.start : 0)));
-    warheadMaxZ = Math.max(...enabledLayers.map((l) => layerEndZ(l)));
-    warheadMaxDiameter = Math.max(...enabledLayers.map((l) => safeNonNeg(l.body.diameter)));
+  if (nonVoidActive.length > 0) {
+    const boundsList = nonVoidActive.map(layerBoundsZ);
+    warheadMinZ = Math.min(...boundsList.map((b) => b.start));
+    warheadMaxZ = Math.max(...boundsList.map((b) => b.end));
+    warheadMaxDiameter = Math.max(...boundsList.map((b) => b.maxD));
   }
 
-  const warheadRefDiameter =
-    shell.enabled && safeNonNeg(shell.body.diameter) > 0
-      ? safeNonNeg(shell.body.diameter)
-      : warheadMaxDiameter;
+  // Reference diameter for case mouth: first enabled non-void layer's diameter (typically Shell), else max
+  const firstRefLayer = nonVoidActive[0];
+  const warheadRefDiameter = firstRefLayer ? layerBoundsZ(firstRefLayer).maxD : warheadMaxDiameter;
 
-  // Warhead layer overlap diagnostics (non-blocking)
-  if (shell.enabled && safeNonNeg(shell.body.diameter) > 0) {
-    const sStart = Number.isFinite(shell.start) ? shell.start : 0;
-    const sEnd = layerEndZ(shell);
-    for (const [name, layer] of [
-      ['Core', core],
-      ['Filling', filling],
-    ] as const) {
-      if (!layer.enabled || safeNonNeg(layer.body.diameter) <= 0) continue;
-      const lStart = Number.isFinite(layer.start) ? layer.start : 0;
-      const lEnd = layerEndZ(layer);
-      if (lEnd <= sStart || lStart >= sEnd) {
+  // Check floating layers relative to first (base) layer
+  if (firstRefLayer) {
+    const baseB = layerBoundsZ(firstRefLayer);
+    for (let i = 1; i < design.layers.length; i++) {
+      const l = design.layers[i];
+      if (!l.enabled) continue;
+      const b = layerBoundsZ(l);
+      if (b.maxD <= 0 || b.end <= b.start) continue;
+      if (b.end <= baseB.start || b.start >= baseB.end) {
         diagnostics.push({
           severity: 'warning',
           code: 'warn_floating_layer',
-          params: { layer: name },
+          params: { layer: l.name || `#${i + 1}` },
         });
       }
     }
   }
 
-  const outerContour = sampleOuterContour(allLayers, warheadMinZ, warheadMaxZ);
+  const outerContour = sampleOuterContour(design.layers, warheadMinZ, warheadMaxZ);
 
-  // Propulsion validation
+  // Propulsion validation (v2: total >= 1, rockets <= 2, rockets must precede propellants)
   const stages = design.propulsion;
   let rocketCount = 0;
   let propellantCount = 0;
@@ -268,8 +472,8 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
     }
   }
 
-  if (propellantCount < 1) {
-    diagnostics.push({ severity: 'error', code: 'err_need_propellant' });
+  if (stages.length < 1) {
+    diagnostics.push({ severity: 'error', code: 'err_need_stage' });
   }
   if (rocketCount > 2) {
     diagnostics.push({ severity: 'error', code: 'err_max_rockets' });
@@ -278,7 +482,7 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
     diagnostics.push({ severity: 'error', code: 'err_rocket_order' });
   }
 
-  const seatingDepth = safeNonNeg(design.seatingDepth);
+  const seatingDepth = toIntMm(design.seatingDepth, 0);
   if (design.seatingDepth < 0) {
     diagnostics.push({ severity: 'warning', code: 'warn_negative_seating' });
   }
@@ -290,8 +494,9 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
 
   for (let i = 0; i < stages.length; i++) {
     const st = stages[i];
-    const D = safeNonNeg(st.diameter);
-    const L = safeNonNeg(st.length);
+    const D = toIntMm(st.diameter, 0);
+    const L = toIntMm(st.length, 0);
+
     if (D <= 0 || L <= 0) {
       diagnostics.push({
         severity: 'error',
@@ -323,7 +528,6 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
         renderMode: 'rocket',
       });
     } else if (propellantCount >= 2) {
-      // Separate-loading bag charges: rounded rectangles, no metallic shoulder
       computedStages.push({
         index: i,
         stage: st,
@@ -333,9 +537,8 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
         renderMode: 'bag_charge',
       });
     } else {
-      // Single propellant stage (cased): compute neck & shoulder toward front neighbor
       const prevStage = i > 0 ? stages[i - 1] : null;
-      const targetD = prevStage ? safeNonNeg(prevStage.diameter) : warheadRefDiameter;
+      const targetD = prevStage ? toIntMm(prevStage.diameter, 0) : warheadRefDiameter;
       const targetR = targetD / 2;
 
       const casedProfile: ProfilePoint[] = [];
@@ -352,8 +555,6 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
         neckLength = clamp(rawNeckL, 0, L * 0.15);
 
         const maxShoulderL = Math.max(0, maxTransitionL - neckLength);
-
-        // Adaptive preferred angle 15° ~ 45° based on diameter ratio
         const ratio = clamp(((D - targetD) / D) * 2.5, 0, 1);
         const prefDeg = 15 + 30 * ratio;
         const prefShoulderL = deltaR / Math.tan((prefDeg * Math.PI) / 180);
@@ -366,16 +567,13 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
           shoulderLength = maxShoulderL;
           shoulderAngleDeg = (Math.atan(deltaR / shoulderLength) * 180) / Math.PI;
         } else {
-          // Cannot satisfy <= 30% transition length AND <= 60° angle
           shoulderLength = maxShoulderL;
           shoulderAngleDeg =
             shoulderLength > 1e-6 ? (Math.atan(deltaR / shoulderLength) * 180) / Math.PI : 90;
           diagnostics.push({
             severity: 'error',
             code: 'err_shoulder_impossible',
-            params: {
-              angle: Math.round(shoulderAngleDeg),
-            },
+            params: { angle: Math.round(shoulderAngleDeg) },
           });
         }
 
@@ -396,7 +594,6 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
             params: { caseD: D, targetD },
           });
         }
-        // Straight cylinder fail-safe
         casedProfile.push({ z: zRear, r: 0 });
         casedProfile.push({ z: zRear, r: R });
         casedProfile.push({ z: zFront, r: R });
@@ -423,22 +620,91 @@ export function computeGeometry(design: AmmoDesign): ComputedGeometry {
   const rMax = Math.max(warheadMaxDiameter / 2, propulsionMaxDiameter / 2, 10);
 
   return {
-    warheadProfiles: {
-      shell: shellProfile,
-      core: coreProfile,
-      filling: fillingProfile,
-      outerContour,
-    },
+    warheadLayers,
+    outerContour,
     propulsionStages: computedStages,
     bounds: { zMin, zMax, rMax },
     summary: {
-      totalLength: Math.max(0, zMax - zMin),
-      warheadLength: Math.max(0, warheadMaxZ - warheadMinZ),
-      propulsionLength: totalPropulsionLength,
-      warheadMaxDiameter,
-      propulsionMaxDiameter,
-      warheadRefDiameter,
+      totalLength: Math.round(Math.max(0, zMax - zMin)),
+      warheadLength: Math.round(Math.max(0, warheadMaxZ - warheadMinZ)),
+      propulsionLength: Math.round(totalPropulsionLength),
+      warheadMaxDiameter: Math.round(warheadMaxDiameter),
+      propulsionMaxDiameter: Math.round(propulsionMaxDiameter),
+      warheadRefDiameter: Math.round(warheadRefDiameter),
     },
     diagnostics,
+  };
+}
+
+export function validateBelt(
+  slotIds: string[],
+  library: AmmoDesign[],
+): BeltValidationResult {
+  const diagnostics: DiagnosticMessage[] = [];
+  if (slotIds.length < 3 || slotIds.length > 6) {
+    diagnostics.push({ severity: 'error', code: 'err_belt_length' });
+  }
+
+  const byId = new Map(library.map((r) => [r.id, r]));
+  const rounds: { slotIdx: number; round: AmmoDesign; geom: ComputedGeometry }[] = [];
+
+  for (let i = 0; i < slotIds.length; i++) {
+    const r = byId.get(slotIds[i]);
+    if (!r) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'err_belt_missing_round',
+        params: { slot: i + 1 },
+      });
+      continue;
+    }
+    rounds.push({ slotIdx: i, round: r, geom: computeGeometry(r) });
+  }
+
+  if (rounds.length === 0) {
+    return {
+      valid: false,
+      diagnostics,
+      refWarheadMaxD: 0,
+      refPropMaxD: 0,
+      refPropLength: 0,
+    };
+  }
+
+  const ref = rounds[0].geom.summary;
+  for (let i = 1; i < rounds.length; i++) {
+    const cur = rounds[i].geom.summary;
+    const slot = rounds[i].slotIdx + 1;
+    const name = rounds[i].round.name;
+
+    if (cur.warheadMaxDiameter !== ref.warheadMaxDiameter) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'err_belt_wh_d_mismatch',
+        params: { slot, name, val: cur.warheadMaxDiameter, ref: ref.warheadMaxDiameter },
+      });
+    }
+    if (cur.propulsionMaxDiameter !== ref.propulsionMaxDiameter) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'err_belt_prop_d_mismatch',
+        params: { slot, name, val: cur.propulsionMaxDiameter, ref: ref.propulsionMaxDiameter },
+      });
+    }
+    if (cur.propulsionLength !== ref.propulsionLength) {
+      diagnostics.push({
+        severity: 'error',
+        code: 'err_belt_prop_l_mismatch',
+        params: { slot, name, val: cur.propulsionLength, ref: ref.propulsionLength },
+      });
+    }
+  }
+
+  return {
+    valid: diagnostics.every((d) => d.severity !== 'error'),
+    diagnostics,
+    refWarheadMaxD: ref.warheadMaxDiameter,
+    refPropMaxD: ref.propulsionMaxDiameter,
+    refPropLength: ref.propulsionLength,
   };
 }

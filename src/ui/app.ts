@@ -1,29 +1,45 @@
 import { t, type I18nKey, type Locale } from '../i18n';
-import { computeGeometry } from '../model/geometry';
-import { cloneMaterials, DEFAULT_MATERIALS } from '../model/materials';
+import {
+  computeGeometry,
+  MAX_WARHEAD_LAYERS,
+  toIntMm,
+  toSignedIntMm,
+  validateBelt,
+} from '../model/geometry';
+import { cloneMaterials, DEFAULT_MATERIALS, VOID_MATERIAL_ID } from '../model/materials';
 import { AMMO_PRESETS, cloneDesign } from '../model/presets';
 import type {
+  AmmoBelt,
   AmmoDesign,
   FuzeType,
   HatchPattern,
+  LinerWarheadLayer,
   Material,
   PropulsionType,
+  SolidWarheadLayer,
   WarheadLayer,
 } from '../model/types';
-import { renderAmmoCanvas } from './canvas';
+import { renderAmmoCanvas, renderBeltCanvas } from './canvas';
 
-const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots'];
+const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots', 'void'];
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
 
 interface AppState {
   locale: Locale;
-  design: AmmoDesign;
+  library: AmmoDesign[];
+  activeRoundId: string;
+  belt: AmmoBelt;
   materials: Material[];
-  selectedPresetId: string;
   zoom: number;
   showGrid: boolean;
   showDimensions: boolean;
   statusMessage: string;
+}
+
+let uidCounter = 100;
+function nextRoundId(): string {
+  uidCounter += 1;
+  return `round_${uidCounter}`;
 }
 
 function escapeHtml(str: string): string {
@@ -34,22 +50,22 @@ function escapeHtml(str: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function normalizeImportedDesign(raw: unknown, materials: Material[]): {
-  design: AmmoDesign;
-  materials: Material[];
-} {
+function normalizeImportedDesign(
+  raw: unknown,
+  materials: Material[],
+): { design: AmmoDesign; materials: Material[] } {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Root must be a JSON object');
   }
   const obj = raw as Record<string, unknown>;
-  const base = cloneDesign(AMMO_PRESETS[0].design);
+  const base = cloneDesign(AMMO_PRESETS[2].design); // 75mm APCR fallback
   const nextMaterials = cloneMaterials(materials);
 
-  // Merge customMaterials if present
   if (Array.isArray(obj.customMaterials)) {
     for (const cm of obj.customMaterials) {
       if (cm && typeof cm === 'object' && typeof (cm as Material).id === 'string') {
         const m = cm as Material;
+        if (m.id === VOID_MATERIAL_ID) continue;
         const idx = nextMaterials.findIndex((x) => x.id === m.id);
         const clean: Material = {
           id: m.id,
@@ -69,62 +85,84 @@ function normalizeImportedDesign(raw: unknown, materials: Material[]): {
     }
   }
 
-  const parseLayer = (src: unknown, fallback: WarheadLayer): WarheadLayer => {
-    if (!src || typeof src !== 'object') return fallback;
-    const s = src as Record<string, unknown>;
+  const parseSolid = (src: unknown, fallbackName: string): SolidWarheadLayer => {
+    const s = (src ?? {}) as Record<string, unknown>;
     const tail = (s.tail ?? s.Tail ?? {}) as Record<string, unknown>;
     const body = (s.body ?? s.Body ?? {}) as Record<string, unknown>;
     const head = (s.head ?? s.Head ?? {}) as Record<string, unknown>;
     return {
+      kind: 'solid',
+      name: typeof s.name === 'string' ? s.name : fallbackName,
       enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
-      start: Number(s.start ?? s.Start ?? fallback.start) || 0,
+      discarding: Boolean(s.discarding),
+      start: toSignedIntMm(Number(s.start ?? s.Start ?? 0)),
       tail: {
-        length: Number(tail.length ?? tail.Length ?? fallback.tail.length) || 0,
-        shape: Number(tail.shape ?? tail.Shape ?? fallback.tail.shape) || 1,
+        length: toIntMm(Number(tail.length ?? tail.Length ?? 0)),
+        shape: Number(tail.shape ?? tail.Shape ?? 1.0) || 1.0,
       },
       body: {
-        length: Number(body.length ?? body.Length ?? fallback.body.length) || 0,
-        diameter: Number(body.diameter ?? body.Diameter ?? fallback.body.diameter) || 0,
+        length: toIntMm(Number(body.length ?? body.Length ?? 100)),
+        diameter: toIntMm(Number(body.diameter ?? body.Diameter ?? 75)),
       },
       head: {
-        length: Number(head.length ?? head.Length ?? fallback.head.length) || 0,
-        shape: Number(head.shape ?? head.Shape ?? fallback.head.shape) || 0,
+        length: toIntMm(Number(head.length ?? head.Length ?? 40)),
+        shape: Number(head.shape ?? head.Shape ?? 0.3) || 0,
       },
-      material: String(s.material ?? s.Material ?? fallback.material),
+      material: String(s.material ?? s.Material ?? 'Steel_RHA'),
     };
   };
 
-  // Support both full AmmoDesign JSON and draft-style { Shell, Core, Filling } JSON
-  const whSrc = (obj.warhead ?? obj) as Record<string, unknown>;
-  const hasDraftKeys = 'Shell' in whSrc || 'Core' in whSrc || 'Filling' in whSrc;
+  const parseLiner = (src: unknown, fallbackName: string): LinerWarheadLayer => {
+    const s = (src ?? {}) as Record<string, unknown>;
+    return {
+      kind: 'liner',
+      name: typeof s.name === 'string' ? s.name : fallbackName,
+      enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
+      discarding: Boolean(s.discarding),
+      start: toSignedIntMm(Number(s.start ?? 40)),
+      depth: toIntMm(Number(s.depth ?? 60), 1),
+      diameter: toIntMm(Number(s.diameter ?? 65), 1),
+      thickness: toIntMm(Number(s.thickness ?? 2), 1),
+      shape: Number(s.shape ?? 1.0) || 1.0,
+      material: String(s.material ?? 'Copper'),
+    };
+  };
 
-  const shellRaw = whSrc.shell ?? whSrc.Shell;
-  const coreRaw = whSrc.core ?? whSrc.Core;
-  const fillingRaw = whSrc.filling ?? whSrc.Filling;
+  let layers: WarheadLayer[] = [];
+
+  if (Array.isArray(obj.layers)) {
+    layers = obj.layers.map((item, i) => {
+      const rec = (item ?? {}) as Record<string, unknown>;
+      if (rec.kind === 'liner') return parseLiner(rec, `Liner ${i + 1}`);
+      return parseSolid(rec, `Layer ${i + 1}`);
+    });
+  } else {
+    // Legacy v1 ({ warhead: { shell, core, filling } }) or Draft ({ Shell, Core, Filling })
+    const whSrc = (obj.warhead ?? obj) as Record<string, unknown>;
+    const shellRaw = whSrc.shell ?? whSrc.Shell;
+    const coreRaw = whSrc.core ?? whSrc.Core;
+    const fillingRaw = whSrc.filling ?? whSrc.Filling;
+    if (shellRaw) layers.push(parseSolid(shellRaw, 'Shell'));
+    if (coreRaw) layers.push(parseSolid(coreRaw, 'Core'));
+    if (fillingRaw) layers.push(parseSolid(fillingRaw, 'Filling'));
+    if (layers.length === 0) layers = base.layers;
+  }
 
   const design: AmmoDesign = {
-    name: typeof obj.name === 'string' ? obj.name : base.name,
-    seatingDepth:
+    id: nextRoundId(),
+    name: typeof obj.name === 'string' ? obj.name : 'Imported Round',
+    seatingDepth: toIntMm(
       typeof obj.seatingDepth === 'number' ? obj.seatingDepth : base.seatingDepth,
-    warhead: {
-      shell: shellRaw
-        ? parseLayer(shellRaw, base.warhead.shell)
-        : { ...base.warhead.shell, enabled: !hasDraftKeys },
-      core: coreRaw
-        ? parseLayer(coreRaw, base.warhead.core)
-        : { ...base.warhead.core, enabled: false },
-      filling: fillingRaw
-        ? parseLayer(fillingRaw, base.warhead.filling)
-        : { ...base.warhead.filling, enabled: false },
-    },
+    ),
+    layers,
     propulsion: Array.isArray(obj.propulsion)
       ? obj.propulsion.map((st) => {
           const item = (st ?? {}) as Record<string, unknown>;
           const type: PropulsionType = item.type === 'rocket' ? 'rocket' : 'propellant';
           return {
             type,
-            diameter: Number(item.diameter) || 75,
-            length: Number(item.length) || 100,
+            diameter: toIntMm(Number(item.diameter) || 75, 1),
+            length: toIntMm(Number(item.length) || 100, 1),
             material: String(
               item.material ??
                 (type === 'rocket' ? 'Solid_Rocket_Fuel' : 'Double_Base_Propellant'),
@@ -146,16 +184,26 @@ function normalizeImportedDesign(raw: unknown, materials: Material[]): {
 }
 
 export function mountApp(root: HTMLElement): void {
+  const initialLibrary = AMMO_PRESETS.map((p) => cloneDesign(p.design));
+
   const state: AppState = {
     locale: 'en',
-    design: cloneDesign(AMMO_PRESETS[0].design),
+    library: initialLibrary,
+    activeRoundId: initialLibrary[0].id, // 73mm PG-9V HEAT-FS
+    belt: {
+      // Pre-configured valid 3-round 75mm belt (APCR - HE - APCR)
+      slots: ['round_75_apcr', 'round_75_he', 'round_75_apcr'],
+    },
     materials: cloneMaterials(DEFAULT_MATERIALS),
-    selectedPresetId: AMMO_PRESETS[0].id,
     zoom: 1,
     showGrid: true,
     showDimensions: true,
     statusMessage: '',
   };
+
+  function getActiveDesign(): AmmoDesign {
+    return state.library.find((r) => r.id === state.activeRoundId) ?? state.library[0];
+  }
 
   function tr(key: I18nKey, params?: Record<string, string | number>): string {
     return t(state.locale, key, params);
@@ -167,10 +215,10 @@ export function mountApp(root: HTMLElement): void {
     return map;
   }
 
-  function buildTraitLabels(): string[] {
+  function buildTraitLabels(design: AmmoDesign): string[] {
     const tags: string[] = [];
-    const trt = state.design.traits;
-    if (trt.sabot) tags.push(tr('trait_sabot'));
+    const trt = design.traits;
+    if (design.layers.some((l) => l.enabled && l.discarding)) tags.push(tr('col_discard'));
     if (trt.ballisticCap) tags.push(tr('trait_ballistic_cap'));
     if (trt.apCap) tags.push(tr('trait_ap_cap'));
     if (trt.tracer) tags.push(tr('trait_tracer'));
@@ -182,16 +230,19 @@ export function mountApp(root: HTMLElement): void {
     return tags;
   }
 
-  /** Fast path: updates canvas, geometry summary, and diagnostics without rebuilding inputs. */
+  /** Fast path: updates main canvas, summary, diagnostics, and belt preview without rebuilding inputs. */
   function refreshPreviewOnly(): void {
-    const geom = computeGeometry(state.design);
+    const design = getActiveDesign();
+    const matMap = getMaterialMap();
+    const geom = computeGeometry(design);
+
     const canvas = root.querySelector<HTMLCanvasElement>('#ammo-canvas');
     if (canvas) {
-      renderAmmoCanvas(canvas, state.design, geom, getMaterialMap(), {
+      renderAmmoCanvas(canvas, design, geom, matMap, {
         zoom: state.zoom,
         showGrid: state.showGrid,
         showDimensions: state.showDimensions,
-        traitLabels: buildTraitLabels(),
+        traitLabels: buildTraitLabels(design),
         datumLabel: tr('canvas_datum'),
         tipLabel: tr('canvas_tip'),
         breechLabel: tr('canvas_breech'),
@@ -206,11 +257,11 @@ export function mountApp(root: HTMLElement): void {
           ? `${cased.shoulderAngleDeg.toFixed(1)}°`
           : '—';
       summaryEl.innerHTML = `
-        <div class="summary-item"><span>${tr('sum_total_l')}</span><span class="summary-val">${geom.summary.totalLength.toFixed(1)} mm</span></div>
-        <div class="summary-item"><span>${tr('sum_warhead_l')}</span><span class="summary-val">${geom.summary.warheadLength.toFixed(1)} mm</span></div>
-        <div class="summary-item"><span>${tr('sum_prop_l')}</span><span class="summary-val">${geom.summary.propulsionLength.toFixed(1)} mm</span></div>
-        <div class="summary-item"><span>${tr('sum_wh_d')}</span><span class="summary-val">${geom.summary.warheadMaxDiameter.toFixed(1)} mm</span></div>
-        <div class="summary-item"><span>${tr('sum_case_d')}</span><span class="summary-val">${geom.summary.propulsionMaxDiameter.toFixed(1)} mm</span></div>
+        <div class="summary-item"><span>${tr('sum_total_l')}</span><span class="summary-val">${geom.summary.totalLength} mm</span></div>
+        <div class="summary-item"><span>${tr('sum_warhead_l')}</span><span class="summary-val">${geom.summary.warheadLength} mm</span></div>
+        <div class="summary-item"><span>${tr('sum_prop_l')}</span><span class="summary-val">${geom.summary.propulsionLength} mm</span></div>
+        <div class="summary-item"><span>${tr('sum_wh_d')}</span><span class="summary-val">${geom.summary.warheadMaxDiameter} mm</span></div>
+        <div class="summary-item"><span>${tr('sum_case_d')}</span><span class="summary-val">${geom.summary.propulsionMaxDiameter} mm</span></div>
         <div class="summary-item"><span>${tr('sum_shoulder')}</span><span class="summary-val">${shoulderStr}</span></div>
       `;
     }
@@ -223,12 +274,44 @@ export function mountApp(root: HTMLElement): void {
         const items = geom.diagnostics
           .map((d) => {
             const cls = d.severity === 'error' ? 'diag-error' : 'diag-warning';
-            const msg = tr(d.code as I18nKey, d.params);
-            return `<li class="${cls}">${escapeHtml(msg)}</li>`;
+            return `<li class="${cls}">${escapeHtml(tr(d.code as I18nKey, d.params))}</li>`;
           })
           .join('');
         diagEl.innerHTML = `<ul class="diag-list">${items}</ul>`;
       }
+    }
+
+    // Belt validation & canvas
+    const beltRes = validateBelt(state.belt.slots, state.library);
+    const beltDiagEl = root.querySelector<HTMLElement>('#belt-diag');
+    if (beltDiagEl) {
+      if (beltRes.valid) {
+        beltDiagEl.innerHTML = `<div class="diag-ok">${escapeHtml(
+          tr('belt_ok', {
+            whD: beltRes.refWarheadMaxD,
+            propD: beltRes.refPropMaxD,
+            propL: beltRes.refPropLength,
+          }),
+        )}</div>`;
+      } else {
+        const items = beltRes.diagnostics
+          .map(
+            (d) =>
+              `<li class="diag-error">${escapeHtml(tr(d.code as I18nKey, d.params))}</li>`,
+          )
+          .join('');
+        beltDiagEl.innerHTML = `<ul class="diag-list">${items}</ul>`;
+      }
+    }
+
+    const beltCanvas = root.querySelector<HTMLCanvasElement>('#belt-canvas');
+    if (beltCanvas) {
+      const byId = new Map(state.library.map((r) => [r.id, r]));
+      const beltItems = state.belt.slots
+        .map((id) => byId.get(id))
+        .filter((r): r is AmmoDesign => Boolean(r))
+        .map((round) => ({ round, geom: computeGeometry(round) }));
+      renderBeltCanvas(beltCanvas, beltItems, matMap);
     }
 
     const statusEl = root.querySelector<HTMLElement>('#status-msg');
@@ -246,29 +329,55 @@ export function mountApp(root: HTMLElement): void {
       .join('');
   }
 
-  function renderLayerRow(
-    key: 'shell' | 'core' | 'filling',
-    labelKey: I18nKey,
-    layer: WarheadLayer,
-  ): string {
+  function renderLayerRow(layer: WarheadLayer, idx: number, total: number): string {
+    const geomCells =
+      layer.kind === 'solid'
+        ? `
+          <div class="geom-inline">
+            <span class="g-lbl">${tr('lbl_tail')}:</span>
+            <input class="num-xs" type="number" step="1" min="0" data-lfield="tail.length" value="${layer.tail.length}" title="Tail Length (mm)" />
+            <input class="num-xs" type="number" step="0.02" min="0.6" max="1" data-lfield="tail.shape" value="${layer.tail.shape}" title="Tail k (0.6-1.0)" />
+            <span class="g-lbl">${tr('lbl_body')}:</span>
+            <input class="num-xs" type="number" step="1" min="0" data-lfield="body.length" value="${layer.body.length}" title="Body Length (mm)" />
+            <input class="num-xs" type="number" step="1" min="0" data-lfield="body.diameter" value="${layer.body.diameter}" title="Body Ø (mm)" />
+            <span class="g-lbl">${tr('lbl_head')}:</span>
+            <input class="num-xs" type="number" step="1" min="0" data-lfield="head.length" value="${layer.head.length}" title="Head Length (mm)" />
+            <input class="num-xs" type="number" step="0.05" min="0" max="1" data-lfield="head.shape" value="${layer.head.shape}" title="Head s (0-1)" />
+          </div>
+        `
+        : `
+          <div class="geom-inline">
+            <span class="g-lbl">${tr('lbl_depth')}:</span>
+            <input class="num-xs" type="number" step="1" min="1" data-lfield="depth" value="${layer.depth}" />
+            <span class="g-lbl">${tr('lbl_diam')}:</span>
+            <input class="num-xs" type="number" step="1" min="1" data-lfield="diameter" value="${layer.diameter}" />
+            <span class="g-lbl">${tr('lbl_thick')}:</span>
+            <input class="num-xs" type="number" step="1" min="1" data-lfield="thickness" value="${layer.thickness}" />
+            <span class="g-lbl">${tr('lbl_n')}:</span>
+            <input class="num-xs" type="number" step="0.05" min="0.4" max="2.5" data-lfield="shape" value="${layer.shape}" />
+          </div>
+        `;
+
     return `
-      <tr data-layer="${key}">
-        <td><input type="checkbox" data-field="enabled" ${layer.enabled ? 'checked' : ''} /></td>
-        <td><strong>${tr(labelKey)}</strong></td>
-        <td><select data-field="material">${renderMaterialOptions(layer.material)}</select></td>
-        <td><input type="number" step="1" data-field="start" value="${layer.start}" /></td>
-        <td><input type="number" step="1" min="0" data-field="tail.length" value="${layer.tail.length}" /></td>
-        <td><input type="number" step="0.01" min="0.6" max="1" data-field="tail.shape" value="${layer.tail.shape}" /></td>
-        <td><input type="number" step="1" min="0" data-field="body.length" value="${layer.body.length}" /></td>
-        <td><input type="number" step="1" min="0" data-field="body.diameter" value="${layer.body.diameter}" /></td>
-        <td><input type="number" step="1" min="0" data-field="head.length" value="${layer.head.length}" /></td>
-        <td><input type="number" step="0.05" min="0" max="1" data-field="head.shape" value="${layer.head.shape}" /></td>
+      <tr data-layer="${idx}">
+        <td><input type="checkbox" data-lfield="enabled" ${layer.enabled ? 'checked' : ''} /></td>
+        <td><input type="text" style="width: 82px" data-lfield="name" value="${escapeHtml(layer.name)}" /></td>
+        <td><span class="kind-badge ${layer.kind}">${tr(layer.kind === 'liner' ? 'kind_liner' : 'kind_solid')}</span></td>
+        <td style="text-align:center"><input type="checkbox" data-lfield="discarding" ${layer.discarding ? 'checked' : ''} /></td>
+        <td><select data-lfield="material">${renderMaterialOptions(layer.material)}</select></td>
+        <td><input class="num-xs" type="number" step="1" data-lfield="start" value="${layer.start}" /></td>
+        <td>${geomCells}</td>
+        <td>
+          <button class="small-btn" data-laction="up" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button class="small-btn" data-laction="down" ${idx === total - 1 ? 'disabled' : ''}>↓</button>
+          <button class="small-btn" data-laction="del">✕</button>
+        </td>
       </tr>
     `;
   }
 
   function renderFull(): void {
-    const d = state.design;
+    const d = getActiveDesign();
     root.innerHTML = `
       <div class="win-bar">
         <span>${tr('app_title')}</span>
@@ -277,14 +386,28 @@ export function mountApp(root: HTMLElement): void {
       </div>
 
       <div class="toolbar">
-        <label>${tr('preset_label')}
+        <label>${tr('library_label')}
+          <select id="round-select">
+            ${state.library
+              .map(
+                (r) =>
+                  `<option value="${escapeHtml(r.id)}" ${r.id === d.id ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
+              )
+              .join('')}
+          </select>
+        </label>
+        <button id="btn-dup-round" class="small-btn">${tr('btn_dup_round')}</button>
+        <button id="btn-del-round" class="small-btn" ${state.library.length <= 1 ? 'disabled' : ''}>${tr('btn_del_round')}</button>
+        <span class="toolbar-sep"></span>
+        <label>${tr('preset_add_label')}
           <select id="preset-select">
+            <option value="">${tr('preset_pick')}</option>
             ${AMMO_PRESETS.map(
-              (p) =>
-                `<option value="${p.id}" ${p.id === state.selectedPresetId ? 'selected' : ''}>${tr(p.labelKey as I18nKey)}</option>`,
+              (p) => `<option value="${p.id}">${tr(p.labelKey as I18nKey)}</option>`,
             ).join('')}
           </select>
         </label>
+        <span class="toolbar-sep"></span>
         <button id="btn-copy-json">${tr('btn_copy_json')}</button>
         <button id="btn-import-json">${tr('btn_import_json')}</button>
         <span id="status-msg" class="status-msg">${escapeHtml(state.statusMessage)}</span>
@@ -295,7 +418,7 @@ export function mountApp(root: HTMLElement): void {
           <fieldset>
             <legend>${tr('sec_general')}</legend>
             <div class="row">
-              <label>${tr('field_name')}: <input id="inp-name" type="text" style="width: 200px" value="${escapeHtml(d.name)}" /></label>
+              <label>${tr('field_name')}: <input id="inp-name" type="text" style="width: 210px" value="${escapeHtml(d.name)}" /></label>
               <label>${tr('field_seating')}: <input id="inp-seating" type="number" step="1" min="0" value="${d.seatingDepth}" /></label>
               <label>${tr('trait_fuze')}:
                 <select id="sel-fuze">
@@ -307,7 +430,6 @@ export function mountApp(root: HTMLElement): void {
               </label>
             </div>
             <div class="traits-grid">
-              <label><input type="checkbox" data-trait="sabot" ${d.traits.sabot ? 'checked' : ''} /> ${tr('trait_sabot')}</label>
               <label><input type="checkbox" data-trait="ballisticCap" ${d.traits.ballisticCap ? 'checked' : ''} /> ${tr('trait_ballistic_cap')}</label>
               <label><input type="checkbox" data-trait="apCap" ${d.traits.apCap ? 'checked' : ''} /> ${tr('trait_ap_cap')}</label>
               <label><input type="checkbox" data-trait="tracer" ${d.traits.tracer ? 'checked' : ''} /> ${tr('trait_tracer')}</label>
@@ -318,26 +440,26 @@ export function mountApp(root: HTMLElement): void {
 
           <fieldset>
             <legend>${tr('sec_warhead')}</legend>
+            <div class="row">
+              <button id="btn-add-solid" class="small-btn" ${d.layers.length >= MAX_WARHEAD_LAYERS ? 'disabled' : ''}>${tr('btn_add_solid')}</button>
+              <button id="btn-add-liner" class="small-btn" ${d.layers.length >= MAX_WARHEAD_LAYERS ? 'disabled' : ''}>${tr('btn_add_liner')}</button>
+            </div>
             <div class="table-wrap">
               <table class="data-table" id="warhead-table">
                 <thead>
                   <tr>
                     <th>${tr('col_enabled')}</th>
-                    <th></th>
+                    <th>${tr('col_layer_name')}</th>
+                    <th>${tr('col_kind')}</th>
+                    <th>${tr('col_discard')}</th>
                     <th>${tr('col_material')}</th>
                     <th>${tr('col_start')}</th>
-                    <th>${tr('col_tail_l')}</th>
-                    <th>${tr('col_tail_k')}</th>
-                    <th>${tr('col_body_l')}</th>
-                    <th>${tr('col_body_d')}</th>
-                    <th>${tr('col_head_l')}</th>
-                    <th>${tr('col_head_s')}</th>
+                    <th>${tr('col_geom')}</th>
+                    <th>${tr('col_actions')}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${renderLayerRow('shell', 'layer_shell', d.warhead.shell)}
-                  ${renderLayerRow('core', 'layer_core', d.warhead.core)}
-                  ${renderLayerRow('filling', 'layer_filling', d.warhead.filling)}
+                  ${d.layers.map((l, idx) => renderLayerRow(l, idx, d.layers.length)).join('')}
                 </tbody>
               </table>
             </div>
@@ -356,8 +478,8 @@ export function mountApp(root: HTMLElement): void {
                     <th>${tr('col_idx')}</th>
                     <th>${tr('col_type')}</th>
                     <th>${tr('col_material')}</th>
-                    <th>${tr('col_diam')}</th>
-                    <th>${tr('col_len')}</th>
+                    <th>${tr('col_diam_mm')}</th>
+                    <th>${tr('col_len_mm')}</th>
                     <th>${tr('col_burn')}</th>
                     <th>${tr('col_actions')}</th>
                   </tr>
@@ -379,7 +501,7 @@ export function mountApp(root: HTMLElement): void {
                       <td><input type="number" step="1" min="1" data-pfield="length" value="${st.length}" /></td>
                       <td>${
                         st.type === 'rocket'
-                          ? `<input type="number" step="0.1" min="0" data-pfield="burnTime" value="${st.burnTime ?? 1.0}" />`
+                          ? `<input type="number" step="0.05" min="0" data-pfield="burnTime" value="${st.burnTime ?? 1.0}" />`
                           : '—'
                       }</td>
                       <td>
@@ -421,22 +543,22 @@ export function mountApp(root: HTMLElement): void {
                     .map(
                       (m, idx) => `
                     <tr data-mat="${idx}">
-                      <td><input type="text" style="width: 112px" data-mfield="name" value="${escapeHtml(m.name)}" /></td>
-                      <td><input type="color" data-mfield="color" value="${m.color}" /></td>
+                      <td><input type="text" style="width: 112px" data-mfield="name" value="${escapeHtml(m.name)}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="color" data-mfield="color" value="${m.color}" ${m.isVoid ? 'disabled' : ''} /></td>
                       <td>
-                        <select data-mfield="hatch">
+                        <select data-mfield="hatch" ${m.isVoid ? 'disabled' : ''}>
                           ${HATCH_OPTIONS.map(
                             (h) =>
                               `<option value="${h}" ${m.hatch === h ? 'selected' : ''}>${tr(`hatch_${h}` as I18nKey)}</option>`,
                           ).join('')}
                         </select>
                       </td>
-                      <td><input type="number" step="0.05" min="0" data-mfield="density" value="${m.density}" /></td>
-                      <td><input type="number" step="10" min="0" data-mfield="strength" value="${m.strength}" /></td>
-                      <td><input type="number" step="1" min="0" max="100" data-mfield="ductility" value="${m.ductility}" /></td>
-                      <td><input type="number" step="0.05" min="0" data-mfield="tntEquivalent" value="${m.tntEquivalent}" /></td>
-                      <td><input type="number" step="0.1" min="0" data-mfield="detonationVelocity" value="${m.detonationVelocity}" /></td>
-                      <td><input type="number" step="0.05" min="0" data-mfield="insensitivity" value="${m.insensitivity}" /></td>
+                      <td><input type="number" step="0.05" min="0" data-mfield="density" value="${m.density}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="number" step="10" min="0" data-mfield="strength" value="${m.strength}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="number" step="1" min="0" max="100" data-mfield="ductility" value="${m.ductility}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="number" step="0.05" min="0" data-mfield="tntEquivalent" value="${m.tntEquivalent}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="number" step="0.1" min="0" data-mfield="detonationVelocity" value="${m.detonationVelocity}" ${m.isVoid ? 'disabled' : ''} /></td>
+                      <td><input type="number" step="0.05" min="0" data-mfield="insensitivity" value="${m.insensitivity}" ${m.isVoid ? 'disabled' : ''} /></td>
                     </tr>
                   `,
                     )
@@ -471,6 +593,36 @@ export function mountApp(root: HTMLElement): void {
             <legend>${tr('sec_diag')}</legend>
             <div id="diag-box"></div>
           </fieldset>
+
+          <fieldset>
+            <legend>${tr('sec_belt')}</legend>
+            <div class="row">
+              <button id="btn-belt-add" class="small-btn" ${state.belt.slots.length >= 6 ? 'disabled' : ''}>${tr('btn_belt_add')}</button>
+              <button id="btn-belt-rem" class="small-btn" ${state.belt.slots.length <= 3 ? 'disabled' : ''}>${tr('btn_belt_rem')}</button>
+            </div>
+            <div class="belt-slots" id="belt-slots">
+              ${state.belt.slots
+                .map(
+                  (rid, idx) => `
+                <label class="belt-slot-item">#${idx + 1}
+                  <select data-bslot="${idx}">
+                    ${state.library
+                      .map(
+                        (r) =>
+                          `<option value="${escapeHtml(r.id)}" ${r.id === rid ? 'selected' : ''}>${escapeHtml(r.name)}</option>`,
+                      )
+                      .join('')}
+                  </select>
+                </label>
+              `,
+                )
+                .join('')}
+            </div>
+            <div class="canvas-frame" style="margin-bottom: 6px;">
+              <canvas id="belt-canvas"></canvas>
+            </div>
+            <div id="belt-diag"></div>
+          </fieldset>
         </div>
       </div>
 
@@ -489,20 +641,51 @@ export function mountApp(root: HTMLElement): void {
   }
 
   function bindEvents(): void {
-    // Language toggle
+    const design = getActiveDesign();
+
     root.querySelector('#btn-lang')?.addEventListener('click', () => {
       state.locale = state.locale === 'en' ? 'zh' : 'en';
       state.statusMessage = '';
       renderFull();
     });
 
-    // Preset switch
+    // Library controls
+    root.querySelector<HTMLSelectElement>('#round-select')?.addEventListener('change', (e) => {
+      state.activeRoundId = (e.target as HTMLSelectElement).value;
+      state.zoom = 1;
+      state.statusMessage = '';
+      renderFull();
+    });
+
+    root.querySelector('#btn-dup-round')?.addEventListener('click', () => {
+      const copy = cloneDesign(design);
+      copy.id = nextRoundId();
+      copy.name = `${design.name} (Copy)`;
+      state.library.push(copy);
+      state.activeRoundId = copy.id;
+      renderFull();
+    });
+
+    root.querySelector('#btn-del-round')?.addEventListener('click', () => {
+      if (state.library.length <= 1) return;
+      const idx = state.library.findIndex((r) => r.id === design.id);
+      state.library.splice(idx, 1);
+      const fallback = state.library[Math.max(0, idx - 1)];
+      state.activeRoundId = fallback.id;
+      // Fix belt slots pointing to deleted round
+      state.belt.slots = state.belt.slots.map((sid) => (sid === design.id ? fallback.id : sid));
+      renderFull();
+    });
+
     root.querySelector<HTMLSelectElement>('#preset-select')?.addEventListener('change', (e) => {
-      const id = (e.target as HTMLSelectElement).value;
-      const preset = AMMO_PRESETS.find((p) => p.id === id);
+      const pid = (e.target as HTMLSelectElement).value;
+      if (!pid) return;
+      const preset = AMMO_PRESETS.find((p) => p.id === pid);
       if (preset) {
-        state.selectedPresetId = id;
-        state.design = cloneDesign(preset.design);
+        const fresh = cloneDesign(preset.design);
+        fresh.id = nextRoundId();
+        state.library.push(fresh);
+        state.activeRoundId = fresh.id;
         state.zoom = 1;
         state.statusMessage = '';
         renderFull();
@@ -512,8 +695,8 @@ export function mountApp(root: HTMLElement): void {
     // Copy JSON
     root.querySelector('#btn-copy-json')?.addEventListener('click', async () => {
       const payload: AmmoDesign = {
-        ...state.design,
-        customMaterials: state.materials,
+        ...design,
+        customMaterials: state.materials.filter((m) => !m.isVoid),
       };
       const json = JSON.stringify(payload, null, 2);
       try {
@@ -521,7 +704,6 @@ export function mountApp(root: HTMLElement): void {
         state.statusMessage = tr('copied_ok');
         refreshPreviewOnly();
       } catch {
-        // Fallback: open dialog with JSON pre-filled
         const dlg = root.querySelector<HTMLDialogElement>('#json-dialog');
         const ta = root.querySelector<HTMLTextAreaElement>('#json-textarea');
         if (dlg && ta) {
@@ -540,8 +722,7 @@ export function mountApp(root: HTMLElement): void {
       const ta = root.querySelector<HTMLTextAreaElement>('#json-textarea');
       if (!dlg || !ta) return;
       try {
-        const clip = await navigator.clipboard.readText();
-        ta.value = clip;
+        ta.value = await navigator.clipboard.readText();
       } catch {
         ta.value = '';
       }
@@ -560,8 +741,9 @@ export function mountApp(root: HTMLElement): void {
       try {
         const parsed = JSON.parse(ta.value);
         const result = normalizeImportedDesign(parsed, state.materials);
-        state.design = result.design;
         state.materials = result.materials;
+        state.library.push(result.design);
+        state.activeRoundId = result.design.id;
         state.statusMessage = tr('import_ok');
         dlg?.close();
         renderFull();
@@ -573,45 +755,89 @@ export function mountApp(root: HTMLElement): void {
 
     // General fields
     root.querySelector<HTMLInputElement>('#inp-name')?.addEventListener('input', (e) => {
-      state.design.name = (e.target as HTMLInputElement).value;
+      design.name = (e.target as HTMLInputElement).value;
+      // Sync name in library & belt dropdowns without rebuilding DOM
+      root
+        .querySelectorAll<HTMLOptionElement>(`option[value="${CSS.escape(design.id)}"]`)
+        .forEach((opt) => {
+          opt.textContent = design.name;
+        });
+      refreshPreviewOnly();
     });
+
     root.querySelector<HTMLInputElement>('#inp-seating')?.addEventListener('input', (e) => {
-      state.design.seatingDepth = Number((e.target as HTMLInputElement).value);
+      design.seatingDepth = toIntMm(Number((e.target as HTMLInputElement).value), 0);
       refreshPreviewOnly();
     });
+
     root.querySelector<HTMLSelectElement>('#sel-fuze')?.addEventListener('change', (e) => {
-      state.design.traits.fuze = (e.target as HTMLSelectElement).value as FuzeType;
+      design.traits.fuze = (e.target as HTMLSelectElement).value as FuzeType;
       refreshPreviewOnly();
     });
+
     root.querySelectorAll<HTMLInputElement>('input[data-trait]').forEach((cb) => {
       cb.addEventListener('change', () => {
         const key = cb.dataset.trait as keyof AmmoDesign['traits'];
         if (key !== 'fuze') {
-          state.design.traits[key] = cb.checked;
+          design.traits[key] = cb.checked;
           refreshPreviewOnly();
         }
       });
     });
 
-    // Warhead layer inputs
-    const whTable = root.querySelector('#warhead-table');
-    whTable?.addEventListener('input', handleWarheadChange);
-    whTable?.addEventListener('change', handleWarheadChange);
+    // Warhead Layers
+    root.querySelector('#btn-add-solid')?.addEventListener('click', () => {
+      if (design.layers.length >= MAX_WARHEAD_LAYERS) return;
+      design.layers.push({
+        kind: 'solid',
+        name: `Layer ${design.layers.length + 1}`,
+        enabled: true,
+        discarding: false,
+        start: 20,
+        tail: { length: 0, shape: 1.0 },
+        body: { length: 80, diameter: 40 },
+        head: { length: 30, shape: 0.3 },
+        material: 'Tungsten_Alloy',
+      });
+      renderFull();
+    });
 
-    // Propulsion table
+    root.querySelector('#btn-add-liner')?.addEventListener('click', () => {
+      if (design.layers.length >= MAX_WARHEAD_LAYERS) return;
+      design.layers.push({
+        kind: 'liner',
+        name: 'Liner',
+        enabled: true,
+        discarding: false,
+        start: 50,
+        depth: 70,
+        diameter: 65,
+        thickness: 2,
+        shape: 1.0,
+        material: 'Copper',
+      });
+      renderFull();
+    });
+
+    const whTable = root.querySelector('#warhead-table');
+    whTable?.addEventListener('input', handleLayerChange);
+    whTable?.addEventListener('change', handleLayerChange);
+    whTable?.addEventListener('click', handleLayerAction);
+
+    // Propulsion
     const propTable = root.querySelector('#propulsion-table');
     propTable?.addEventListener('input', handlePropulsionInput);
     propTable?.addEventListener('change', handlePropulsionChange);
     propTable?.addEventListener('click', handlePropulsionAction);
 
     root.querySelector('#btn-add-rocket')?.addEventListener('click', () => {
-      // Insert rocket at end of existing rockets (before propellants)
-      const firstPropIdx = state.design.propulsion.findIndex((s) => s.type === 'propellant');
-      const insertIdx = firstPropIdx === -1 ? state.design.propulsion.length : firstPropIdx;
-      state.design.propulsion.splice(insertIdx, 0, {
+      const firstPropIdx = design.propulsion.findIndex((s) => s.type === 'propellant');
+      const insertIdx = firstPropIdx === -1 ? design.propulsion.length : firstPropIdx;
+      const refD = computeGeometry(design).summary.warheadRefDiameter || 75;
+      design.propulsion.splice(insertIdx, 0, {
         type: 'rocket',
-        diameter: Math.max(20, state.design.warhead.shell.body.diameter - 10),
-        length: 250,
+        diameter: Math.max(20, refD - 10),
+        length: 220,
         material: 'Solid_Rocket_Fuel',
         burnTime: 1.0,
       });
@@ -619,16 +845,17 @@ export function mountApp(root: HTMLElement): void {
     });
 
     root.querySelector('#btn-add-propellant')?.addEventListener('click', () => {
-      state.design.propulsion.push({
+      const refD = computeGeometry(design).summary.warheadRefDiameter || 75;
+      design.propulsion.push({
         type: 'propellant',
-        diameter: Math.max(20, state.design.warhead.shell.body.diameter),
+        diameter: Math.max(20, refD),
         length: 160,
         material: 'Double_Base_Propellant',
       });
       renderFull();
     });
 
-    // Materials table
+    // Materials
     const matTable = root.querySelector('#materials-table');
     matTable?.addEventListener('input', handleMaterialEdit);
     matTable?.addEventListener('change', handleMaterialEdit);
@@ -671,28 +898,84 @@ export function mountApp(root: HTMLElement): void {
       state.showDimensions = (e.target as HTMLInputElement).checked;
       refreshPreviewOnly();
     });
+
+    // Belt controls
+    root.querySelector('#btn-belt-add')?.addEventListener('click', () => {
+      if (state.belt.slots.length >= 6) return;
+      state.belt.slots.push(design.id);
+      renderFull();
+    });
+    root.querySelector('#btn-belt-rem')?.addEventListener('click', () => {
+      if (state.belt.slots.length <= 3) return;
+      state.belt.slots.pop();
+      renderFull();
+    });
+    root.querySelector('#belt-slots')?.addEventListener('change', (e) => {
+      const sel = e.target as HTMLSelectElement;
+      const idx = Number(sel.dataset.bslot);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.belt.slots.length) {
+        state.belt.slots[idx] = sel.value;
+        refreshPreviewOnly();
+      }
+    });
   }
 
-  function handleWarheadChange(e: Event): void {
+  function handleLayerChange(e: Event): void {
     const target = e.target as HTMLInputElement | HTMLSelectElement;
     const trEl = target.closest<HTMLTableRowElement>('tr[data-layer]');
     if (!trEl) return;
-    const layerKey = trEl.dataset.layer as 'shell' | 'core' | 'filling';
-    const field = target.dataset.field;
-    if (!field) return;
+    const idx = Number(trEl.dataset.layer);
+    const field = target.dataset.lfield;
+    const layer = getActiveDesign().layers[idx];
+    if (!layer || !field) return;
 
-    const layer = state.design.warhead[layerKey];
     if (field === 'enabled') {
       layer.enabled = (target as HTMLInputElement).checked;
+    } else if (field === 'discarding') {
+      layer.discarding = (target as HTMLInputElement).checked;
+    } else if (field === 'name') {
+      layer.name = target.value;
     } else if (field === 'material') {
       layer.material = target.value;
     } else if (field === 'start') {
-      layer.start = Number(target.value);
-    } else {
+      layer.start = toSignedIntMm(Number(target.value));
+    } else if (layer.kind === 'solid') {
       const [seg, prop] = field.split('.') as ['tail' | 'body' | 'head', string];
-      (layer[seg] as unknown as Record<string, number>)[prop] = Number(target.value);
+      const val = Number(target.value);
+      if (prop === 'shape') {
+        (layer[seg] as unknown as Record<string, number>)[prop] = val;
+      } else {
+        (layer[seg] as unknown as Record<string, number>)[prop] = toIntMm(val, 0);
+      }
+    } else {
+      const val = Number(target.value);
+      if (field === 'shape') layer.shape = val;
+      else if (field === 'depth') layer.depth = toIntMm(val, 1);
+      else if (field === 'diameter') layer.diameter = toIntMm(val, 1);
+      else if (field === 'thickness') layer.thickness = toIntMm(val, 1);
     }
     refreshPreviewOnly();
+  }
+
+  function handleLayerAction(e: Event): void {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-laction]');
+    if (!btn) return;
+    const trEl = btn.closest<HTMLTableRowElement>('tr[data-layer]');
+    if (!trEl) return;
+    const idx = Number(trEl.dataset.layer);
+    const action = btn.dataset.laction;
+    const arr = getActiveDesign().layers;
+
+    if (action === 'up' && idx > 0) {
+      [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+      renderFull();
+    } else if (action === 'down' && idx < arr.length - 1) {
+      [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+      renderFull();
+    } else if (action === 'del') {
+      arr.splice(idx, 1);
+      renderFull();
+    }
   }
 
   function handlePropulsionInput(e: Event): void {
@@ -701,11 +984,11 @@ export function mountApp(root: HTMLElement): void {
     if (!trEl) return;
     const idx = Number(trEl.dataset.stage);
     const field = target.dataset.pfield;
-    const stage = state.design.propulsion[idx];
+    const stage = getActiveDesign().propulsion[idx];
     if (!stage || !field) return;
 
-    if (field === 'diameter') stage.diameter = Number(target.value);
-    else if (field === 'length') stage.length = Number(target.value);
+    if (field === 'diameter') stage.diameter = toIntMm(Number(target.value), 1);
+    else if (field === 'length') stage.length = toIntMm(Number(target.value), 1);
     else if (field === 'burnTime') stage.burnTime = Number(target.value);
     refreshPreviewOnly();
   }
@@ -716,7 +999,7 @@ export function mountApp(root: HTMLElement): void {
     if (!trEl) return;
     const idx = Number(trEl.dataset.stage);
     const field = target.dataset.pfield;
-    const stage = state.design.propulsion[idx];
+    const stage = getActiveDesign().propulsion[idx];
     if (!stage || !field) return;
 
     if (field === 'type') {
@@ -736,7 +1019,7 @@ export function mountApp(root: HTMLElement): void {
     if (!trEl) return;
     const idx = Number(trEl.dataset.stage);
     const action = btn.dataset.paction;
-    const arr = state.design.propulsion;
+    const arr = getActiveDesign().propulsion;
 
     if (action === 'up' && idx > 0) {
       [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
@@ -757,14 +1040,15 @@ export function mountApp(root: HTMLElement): void {
     const idx = Number(trEl.dataset.mat);
     const field = target.dataset.mfield as keyof Material | undefined;
     const mat = state.materials[idx];
-    if (!mat || !field) return;
+    if (!mat || !field || mat.isVoid) return;
 
     if (field === 'name') {
       mat.name = target.value;
-      // Refresh dropdown option labels without blowing away focus
-      root.querySelectorAll<HTMLOptionElement>(`option[value="${CSS.escape(mat.id)}"]`).forEach((opt) => {
-        opt.textContent = mat.name;
-      });
+      root
+        .querySelectorAll<HTMLOptionElement>(`option[value="${CSS.escape(mat.id)}"]`)
+        .forEach((opt) => {
+          opt.textContent = mat.name;
+        });
     } else if (field === 'color') {
       mat.color = target.value;
     } else if (field === 'hatch') {
