@@ -36,7 +36,10 @@ import {
   AmmoPickBuffer,
   renderAmmoCanvas,
   type CanvasViewportMetrics,
+  type LockedViewportTransform,
 } from './canvas';
+import { clamp } from '../model/geometry';
+import { hitTestDimension, type BlueprintDimension } from './dimensions';
 
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
 
@@ -499,11 +502,170 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   `;
 
   let lastMetrics: CanvasViewportMetrics | null = null;
+  let hoverDimId: string | null = null;
+  let hoverDimTooltip: string | null = null;
+  let activeDimId: string | null = null;
+  let lockedTransform: LockedViewportTransform | null = null;
 
   const getMaterialMap = (): Map<string, Material> => {
     const map = new Map<string, Material>();
     for (const m of ctx.materials) map.set(m.id, m);
     return map;
+  };
+
+  const readSelectedField = (sel: SelectionTarget, field: string): number => {
+    if (sel.kind === 'layer') {
+      const layer = design.layers[sel.index];
+      if (!layer) return 0;
+      if (field === 'start') return layer.start;
+      if (field === 'tail.length') return layer.tail.length;
+      if (field === 'tail.shape') return layer.tail.shape;
+      if (field === 'body.length') return layer.body.length;
+      if (field === 'body.diameter') return layer.body.diameter;
+      if (layer.kind === 'solid') {
+        if (field === 'head.length') return layer.head.length;
+        if (field === 'head.shape') return layer.head.shape;
+      } else {
+        if (field === 'linerDepth') return layer.linerDepth;
+        if (field === 'linerThickness') return layer.linerThickness;
+        if (field === 'linerShape') return layer.linerShape;
+      }
+      return 0;
+    } else {
+      const st = design.propulsion[sel.index];
+      if (!st) return 0;
+      if (field === 'length') return st.length;
+      if (field === 'diameter') return st.diameter;
+      if (field === 'burnTime') return st.burnTime ?? 1.0;
+      return 0;
+    }
+  };
+
+  const writeSelectedField = (sel: SelectionTarget, field: string, value: number): void => {
+    if (sel.kind === 'layer') {
+      const layer = design.layers[sel.index];
+      if (!layer) return;
+      if (field === 'start') layer.start = toSignedIntMm(value);
+      else if (field === 'tail.length') layer.tail.length = toIntMm(value, 0);
+      else if (field === 'tail.shape') layer.tail.shape = Number(clamp(value, 0.6, 1.0).toFixed(2));
+      else if (field === 'body.length')
+        layer.body.length = toIntMm(value, layer.kind === 'shaped_charge' ? 1 : 0);
+      else if (field === 'body.diameter')
+        layer.body.diameter = toIntMm(value, layer.kind === 'shaped_charge' ? 4 : 1);
+      else if (layer.kind === 'solid') {
+        if (field === 'head.length') layer.head.length = toIntMm(value, 0);
+        else if (field === 'head.shape') layer.head.shape = Number(clamp(value, 0, 1).toFixed(2));
+      } else {
+        if (field === 'linerDepth') layer.linerDepth = toIntMm(value, 1);
+        else if (field === 'linerThickness') layer.linerThickness = toIntMm(value, 1);
+        else if (field === 'linerShape')
+          layer.linerShape = Number(clamp(value, 0.4, 2.5).toFixed(2));
+      }
+      if (layer.kind === 'shaped_charge') enforceShapedChargeConstraints(layer);
+    } else {
+      const st = design.propulsion[sel.index];
+      if (!st) return;
+      if (field === 'length') st.length = toIntMm(value, 1);
+      else if (field === 'diameter') st.diameter = toIntMm(value, 1);
+      else if (field === 'burnTime') st.burnTime = Number(Math.max(0, value).toFixed(2));
+    }
+  };
+
+  const syncInspectorInputsInPlace = (sel: SelectionTarget): void => {
+    if (sel.kind === 'layer') {
+      const layer = design.layers[sel.index];
+      const form = container.querySelector<HTMLElement>('#lab-single-form');
+      if (!layer || !form) return;
+      const setVal = (f: string, v: number | string) => {
+        form.querySelectorAll<HTMLInputElement>(`input[data-sfield="${f}"]`).forEach((el) => {
+          el.value = String(v);
+        });
+      };
+      setVal('start', layer.start);
+      setVal('tail.length', layer.tail.length);
+      setVal('tail.shape', layer.tail.shape);
+      setVal('body.length', layer.body.length);
+      setVal('body.diameter', layer.body.diameter);
+      if (layer.kind === 'solid') {
+        setVal('head.length', layer.head.length);
+        setVal('head.shape', layer.head.shape);
+      } else {
+        setVal('linerDepth', layer.linerDepth);
+        setVal('linerThickness', layer.linerThickness);
+        setVal('linerShape', layer.linerShape);
+        const depthEl = form.querySelector<HTMLInputElement>('input[data-sfield="linerDepth"]');
+        if (depthEl) depthEl.max = String(layer.body.length);
+        const maxThick = Math.max(1, Math.min(20, Math.floor(layer.body.diameter / 4)));
+        const thickEl = form.querySelector<HTMLInputElement>('input[data-sfield="linerThickness"]');
+        if (thickEl) thickEl.max = String(maxThick);
+      }
+    } else {
+      const st = design.propulsion[sel.index];
+      const form = container.querySelector<HTMLElement>('#lab-single-stage-form');
+      if (!st || !form) return;
+      const setVal = (f: string, v: number | string) => {
+        form.querySelectorAll<HTMLInputElement>(`input[data-psfield="${f}"]`).forEach((el) => {
+          el.value = String(v);
+        });
+      };
+      setVal('length', st.length);
+      setVal('diameter', st.diameter);
+      if (st.type === 'rocket') setVal('burnTime', st.burnTime ?? 1.0);
+    }
+  };
+
+  const openInlineMaterialDropdown = (dim: BlueprintDimension, sel: SelectionTarget): void => {
+    const wrap = container.querySelector<HTMLElement>('.cad-canvas-wrap');
+    if (!wrap) return;
+    wrap.querySelector('#lab-inline-mat-select')?.remove();
+
+    let currentMat = 'Steel_RHA';
+    if (sel.kind === 'layer') {
+      const l = design.layers[sel.index];
+      if (!l) return;
+      if (l.kind === 'solid') currentMat = l.material;
+      else currentMat = dim.field === 'linerMaterial' ? l.linerMaterial : l.chargeMaterial;
+    } else {
+      const st = design.propulsion[sel.index];
+      if (!st) return;
+      currentMat = st.material;
+    }
+
+    const selectEl = document.createElement('select');
+    selectEl.id = 'lab-inline-mat-select';
+    selectEl.innerHTML = renderMatOptions(currentMat);
+    selectEl.style.position = 'absolute';
+    selectEl.style.left = `${Math.max(4, Math.round(dim.hitRect.x))}px`;
+    selectEl.style.top = `${Math.max(4, Math.round(dim.hitRect.y))}px`;
+    selectEl.style.zIndex = '20';
+    wrap.appendChild(selectEl);
+
+    const close = () => {
+      selectEl.remove();
+    };
+
+    selectEl.addEventListener('change', () => {
+      ctx.history.pushSnapshot(design);
+      if (sel.kind === 'layer') {
+        const l = design.layers[sel.index];
+        if (l) {
+          if (l.kind === 'solid') l.material = selectEl.value;
+          else if (dim.field === 'linerMaterial') l.linerMaterial = selectEl.value;
+          else l.chargeMaterial = selectEl.value;
+        }
+      } else {
+        const st = design.propulsion[sel.index];
+        if (st) st.material = selectEl.value;
+      }
+      close();
+      ctx.onRequestFullRender();
+    });
+
+    selectEl.addEventListener('blur', close);
+    selectEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') close();
+    });
+    selectEl.focus();
   };
 
   const refreshCanvasAndStatus = (): void => {
@@ -514,9 +676,12 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         zoom: ctx.zoom,
         panX: lab.panX,
         panY: lab.panY,
+        lockedTransform,
         showGrid: ctx.showGrid,
         showDimensions: ctx.showDimensions,
         showBlueprintDimensions: lab.showBlueprintDims,
+        hoverDimId,
+        activeDimId,
         traitLabels: buildTraitLabels(),
         datumLabel: tr('canvas_datum'),
         tipLabel: tr('canvas_tip'),
@@ -561,7 +726,11 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       const coordStr = lab.cursorWorld
         ? `z: ${Math.round(lab.cursorWorld.z)} mm, r: ${Math.round(Math.abs(lab.cursorWorld.r))} mm`
         : 'z: —, r: —';
-      const hoverStr = lab.hover ? targetLabel(design, lab.hover, tr) : tr('lab_status_none');
+      const hoverStr = hoverDimTooltip
+        ? hoverDimTooltip
+        : lab.hover
+          ? targetLabel(design, lab.hover, tr)
+          : tr('lab_status_none');
       const errCount = geom.diagnostics.filter((d) => d.severity === 'error').length;
       const warnCount = geom.diagnostics.filter((d) => d.severity === 'warning').length;
       const diagBadge =
@@ -627,7 +796,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     refreshCanvasAndStatus();
   });
 
-  // --- Bind Canvas Mouse Interaction (Pick / Hover / Zoom / Pan) ---
+  // --- Bind Canvas Mouse Interaction (Dim Controls / Pick / Hover / Zoom / Pan) ---
   const canvasEl = container.querySelector<HTMLCanvasElement>('#lab-canvas');
   if (canvasEl) {
     let isPanning = false;
@@ -636,9 +805,57 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     let panOrigX = 0;
     let panOrigY = 0;
 
+    let dragState: {
+      dim: BlueprintDimension;
+      sel: SelectionTarget;
+      startClientX: number;
+      startValue: number;
+      rollback: AmmoDesign;
+      pointerId: number;
+    } | null = null;
+
+    const finishDrag = (cancelled: boolean) => {
+      if (!dragState) return;
+      const { pointerId, rollback } = dragState;
+      if (cancelled) {
+        // Revert design in-place
+        Object.assign(design, rollback);
+        ctx.history.undo(design); // discard pushed snapshot cleanly
+      }
+      if (canvasEl.hasPointerCapture(pointerId)) {
+        canvasEl.releasePointerCapture(pointerId);
+      }
+      dragState = null;
+      activeDimId = null;
+      lockedTransform = null;
+      canvasEl.style.cursor = 'crosshair';
+      if (cancelled) {
+        ctx.onRequestFullRender();
+      } else {
+        // Update Undo/Redo button enabled state without tearing down layout
+        const undoBtn = container.querySelector<HTMLButtonElement>('#lab-undo');
+        const redoBtn = container.querySelector<HTMLButtonElement>('#lab-redo');
+        if (undoBtn) undoBtn.disabled = !ctx.history.canUndo();
+        if (redoBtn) redoBtn.disabled = !ctx.history.canRedo();
+        refreshCanvasAndStatus();
+      }
+    };
+
+    const onEscKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && dragState) {
+        ev.preventDefault();
+        finishDrag(true);
+      }
+    };
+    canvasEl.tabIndex = 0;
+    canvasEl.addEventListener('keydown', onEscKey);
+
     canvasEl.addEventListener('contextmenu', (e) => e.preventDefault());
 
     canvasEl.addEventListener('pointerdown', (e) => {
+      // Dismiss any open inline material select
+      container.querySelector('#lab-inline-mat-select')?.remove();
+
       if (e.button === 1 || e.button === 2) {
         isPanning = true;
         panStartX = e.clientX;
@@ -651,7 +868,49 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       }
       if (e.button === 0) {
         const rect = canvasEl.getBoundingClientRect();
-        const hit = ctx.pickBuffer.pick(e.clientX - rect.left, e.clientY - rect.top);
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+
+        // 1. Priority: Blueprint Dimension controls (when single-selected)
+        if (lab.selection.items.length === 1 && lastMetrics && lastMetrics.dimensions.length > 0) {
+          const hitDim = hitTestDimension(lastMetrics.dimensions, x, y);
+          if (hitDim) {
+            const sel = lab.selection.items[0];
+            if (hitDim.controlMode === 'material') {
+              openInlineMaterialDropdown(hitDim, sel);
+              return;
+            }
+            // Start decoupled scrub / move drag
+            const rollback = structuredClone(design);
+            ctx.history.pushSnapshot(design);
+            lockedTransform = {
+              scale: lastMetrics.scale,
+              startX: lastMetrics.startX,
+              centerY: lastMetrics.centerY,
+              zMax: lastMetrics.zMax,
+            };
+            activeDimId = hitDim.id;
+            hoverDimId = hitDim.id;
+            hoverDimTooltip = hitDim.tooltip;
+            dragState = {
+              dim: hitDim,
+              sel,
+              startClientX: e.clientX,
+              startValue: readSelectedField(sel, hitDim.field),
+              rollback,
+              pointerId: e.pointerId,
+            };
+            canvasEl.setPointerCapture(e.pointerId);
+            canvasEl.style.cursor = 'none';
+            canvasEl.focus();
+            refreshCanvasAndStatus();
+            e.preventDefault();
+            return;
+          }
+        }
+
+        // 2. Fallback: Pick-Buffer object selection
+        const hit = ctx.pickBuffer.pick(x, y);
         const multi = e.ctrlKey || e.metaKey || e.shiftKey;
         if (hit) {
           lab.selection = multi
@@ -669,6 +928,33 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
 
+      if (dragState && lockedTransform) {
+        const dx = e.clientX - dragState.startClientX;
+        const mode = dragState.dim.controlMode;
+        let nextVal = dragState.startValue;
+
+        if (mode === 'move-z') {
+          // Spatial follow: Tip (+z) is LEFT, so dragging left (-dx) increases Start (+z)
+          const rawDelta = -(dx / Math.max(0.1, lockedTransform.scale));
+          const step = e.shiftKey ? 5 : 1;
+          nextVal = dragState.startValue + Math.round(rawDelta / step) * step;
+        } else if (mode === 'scrub-int') {
+          // Scheme A decoupled scrub: Right = +, Left = - (min 1 mm granularity)
+          const pxPerMm = e.shiftKey ? 0.5 : 2;
+          const deltaMm = Math.round(dx / pxPerMm);
+          nextVal = dragState.startValue + deltaMm;
+        } else if (mode === 'scrub-float') {
+          // Scheme A decoupled float scrub: Right = +, Left = -
+          const perPx = e.shiftKey ? 0.001 : 0.005;
+          nextVal = dragState.startValue + dx * perPx;
+        }
+
+        writeSelectedField(dragState.sel, dragState.dim.field, nextVal);
+        syncInspectorInputsInPlace(dragState.sel);
+        refreshCanvasAndStatus();
+        return;
+      }
+
       if (isPanning) {
         lab.panX = panOrigX + (e.clientX - panStartX);
         lab.panY = panOrigY + (e.clientY - panStartY);
@@ -680,9 +966,30 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         lab.cursorWorld = lastMetrics.screenToWorld(x, y);
       }
 
+      // 1. Check Dimension hover first
+      const hitDim =
+        lab.selection.items.length === 1 && lastMetrics
+          ? hitTestDimension(lastMetrics.dimensions, x, y)
+          : null;
+
+      if (hitDim) {
+        const dimChanged = hoverDimId !== hitDim.id || lab.hover !== null;
+        hoverDimId = hitDim.id;
+        hoverDimTooltip = hitDim.tooltip;
+        lab.hover = null;
+        canvasEl.style.cursor = hitDim.controlMode === 'material' ? 'pointer' : 'ew-resize';
+        if (dimChanged) refreshCanvasAndStatus();
+        return;
+      }
+
+      // 2. Fallback to Pick-Buffer hover
       const nextHover = ctx.pickBuffer.pick(x, y);
       const changed =
-        nextHover?.kind !== lab.hover?.kind || nextHover?.index !== lab.hover?.index;
+        hoverDimId !== null ||
+        nextHover?.kind !== lab.hover?.kind ||
+        nextHover?.index !== lab.hover?.index;
+      hoverDimId = null;
+      hoverDimTooltip = null;
       lab.hover = nextHover;
       canvasEl.style.cursor = nextHover ? 'pointer' : 'crosshair';
 
@@ -697,6 +1004,10 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     });
 
     canvasEl.addEventListener('pointerup', (e) => {
+      if (dragState) {
+        finishDrag(false);
+        return;
+      }
       if (isPanning) {
         isPanning = false;
         if (canvasEl.hasPointerCapture(e.pointerId)) {
@@ -706,8 +1017,11 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     });
 
     canvasEl.addEventListener('pointerleave', () => {
-      if (!isPanning && (lab.hover || lab.cursorWorld)) {
+      if (dragState || isPanning) return;
+      if (lab.hover || hoverDimId || lab.cursorWorld) {
         lab.hover = null;
+        hoverDimId = null;
+        hoverDimTooltip = null;
         lab.cursorWorld = null;
         refreshCanvasAndStatus();
       }

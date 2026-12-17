@@ -29,8 +29,10 @@ export interface RenderOptions {
   lockedTransform?: LockedViewportTransform | null;
   showGrid: boolean;
   showDimensions: boolean;
-  /** Phase A: render blueprint dimensions for single selected object */
+  /** Phase A/B: render blueprint dimensions for single selected object */
   showBlueprintDimensions?: boolean;
+  hoverDimId?: string | null;
+  activeDimId?: string | null;
   traitLabels: string[];
   datumLabel: string;
   tipLabel: string;
@@ -743,17 +745,26 @@ export function renderAmmoCanvas(
   ctx.stroke();
   ctx.restore();
 
-  // Phase A: Single-selection Blueprint Dimensions
+  // Phase A/B: Single-selection Blueprint Dimensions
   const showBlueprint =
     Boolean(opts.showBlueprintDimensions) && selectedList.length === 1;
   if (showBlueprint) {
-    const bpDims = buildBlueprintDimensions(design, geom, selectedList[0], {
-      toX,
-      toY,
-      scale,
-    });
+    const bpDims = buildBlueprintDimensions(
+      design,
+      geom,
+      selectedList[0],
+      {
+        toX,
+        toY,
+        scale,
+      },
+      materialMap,
+    );
     metrics.dimensions = bpDims;
-    drawBlueprintDimensions(ctx, bpDims);
+    drawBlueprintDimensions(ctx, bpDims, {
+      hoverDimId: opts.hoverDimId ?? null,
+      activeDimId: opts.activeDimId ?? null,
+    });
   }
 
   // Orientation & Dimensions
