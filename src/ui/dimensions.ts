@@ -604,6 +604,46 @@ export function buildBlueprintDimensions(
       );
     }
 
+    // Frontmost propulsion stage owns the Case Neck (seatingDepth) control
+    if (ps.index === 0) {
+      const neck = toIntMm(design.seatingDepth, 0);
+      const xDatum = toX(0);
+      if (Math.abs(xDatum - xFront) >= MIN_INLINE_PX && neck > 0) {
+        dims.push({
+          kind: 'linear-h',
+          id: 'seatingDepth',
+          field: 'seatingDepth',
+          tooltip: 'Case Neck (mm)',
+          valueText: String(neck),
+          subLabel: 'Neck',
+          controlMode: 'scrub-int',
+          x1: Math.min(xFront, xDatum),
+          x2: Math.max(xFront, xDatum),
+          y: topLane2,
+          extY1: topLane1,
+          extY2: envTopY,
+          hitRect: emptyRect(),
+        });
+      } else {
+        dims.push(
+          makeCallout(
+            'seatingDepth',
+            'seatingDepth',
+            'Case Neck (mm)',
+            String(neck),
+            'Neck',
+            'scrub-int',
+            xFront,
+            yTopPart,
+            xFront - 16,
+            topLane2,
+            'left',
+            true,
+          ),
+        );
+      }
+    }
+
     dims.push({
       kind: 'material',
       id: 'material',

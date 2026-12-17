@@ -55,7 +55,7 @@ const EN = {
 
   sec_general: 'General & Traits (Labels Only)',
   field_name: 'Name',
-  field_seating: 'Seating Depth (mm)',
+  field_seating: 'Case Neck (mm)',
   trait_ballistic_cap: 'Ballistic Cap',
   trait_ap_cap: 'AP Cap',
   trait_tracer: 'Tracer',
@@ -145,8 +145,8 @@ const EN = {
   warn_no_warhead_layer: 'Warning: No active non-Void warhead layer.',
   warn_max_layers: 'Warning: Exceeds recommended limit of {max} warhead layers.',
   warn_floating_layer: 'Warning: Layer "{layer}" does not overlap base layer axially.',
-  warn_negative_seating: 'Warning: Seating depth < 0; clamped to 0.',
-  warn_deep_seating: 'Warning: Seating depth exceeds 50% of front propulsion stage length.',
+  warn_negative_seating: 'Warning: Case Neck < 0; clamped to 0.',
+  warn_deep_seating: 'Warning: Case Neck exceeds 50% of front propulsion stage length.',
   warn_case_narrower:
     'Warning: Case Ø ({caseD} mm) is narrower than target Ø ({targetD} mm); drawn straight.',
 
@@ -221,7 +221,7 @@ const ZH: Record<I18nKey, string> = {
 
   sec_general: '常规与词条（仅标签展示）',
   field_name: '弹药名称',
-  field_seating: '埋入深度 (mm)',
+  field_seating: '弹颈结合长 (mm)',
   trait_ballistic_cap: '风帽',
   trait_ap_cap: '被帽',
   trait_tracer: '曳光',
@@ -311,8 +311,8 @@ const ZH: Record<I18nKey, string> = {
   warn_no_warhead_layer: '警告：当前没有启用的非空腔弹头层级。',
   warn_max_layers: '警告：超过建议上限 {max} 层。',
   warn_floating_layer: '警告：层级“{layer}”与基础层在轴向上无重叠（悬空）。',
-  warn_negative_seating: '警告：埋入深度不能为负，已按 0 处理。',
-  warn_deep_seating: '警告：埋入深度超过首段推进部长度的 50%。',
+  warn_negative_seating: '警告：弹颈结合长不能为负，已按 0 处理。',
+  warn_deep_seating: '警告：弹颈结合长超过首段推进部长度的 50%。',
   warn_case_narrower:
     '警告：弹壳直径 ({caseD} mm) 小于对接目标直径 ({targetD} mm)，已按直筒兜底绘制。',
 

@@ -178,7 +178,11 @@ function normalizeImportedDesign(
     id: nextRoundId(),
     name: typeof obj.name === 'string' ? obj.name : 'Imported Round',
     seatingDepth: toIntMm(
-      typeof obj.seatingDepth === 'number' ? obj.seatingDepth : base.seatingDepth,
+      typeof obj.seatingDepth === 'number'
+        ? obj.seatingDepth
+        : typeof obj.caseNeck === 'number'
+          ? obj.caseNeck
+          : base.seatingDepth,
     ),
     layers,
     propulsion: Array.isArray(obj.propulsion)

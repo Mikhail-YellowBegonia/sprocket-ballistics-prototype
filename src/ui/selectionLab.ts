@@ -255,6 +255,11 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
             <div class="insp-row"><label>${tr('col_diam_mm')}</label><input type="number" step="1" min="1" data-psfield="diameter" value="${st.diameter}" /></div>
             <div class="insp-row"><label>${tr('col_len_mm')}</label><input type="number" step="1" min="1" data-psfield="length" value="${st.length}" /></div>
             ${
+              sel.index === 0
+                ? `<div class="insp-row"><label>${tr('field_seating')}</label><input type="number" step="1" min="0" data-psfield="seatingDepth" value="${design.seatingDepth}" /></div>`
+                : ''
+            }
+            ${
               st.type === 'rocket'
                 ? `<div class="insp-row"><label>${tr('col_burn')}</label><input type="number" step="0.05" min="0" data-psfield="burnTime" value="${st.burnTime ?? 1.0}" /></div>`
                 : ''
@@ -537,6 +542,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       if (field === 'length') return st.length;
       if (field === 'diameter') return st.diameter;
       if (field === 'burnTime') return st.burnTime ?? 1.0;
+      if (field === 'seatingDepth') return design.seatingDepth;
       return 0;
     }
   };
@@ -568,6 +574,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       if (field === 'length') st.length = toIntMm(value, 1);
       else if (field === 'diameter') st.diameter = toIntMm(value, 1);
       else if (field === 'burnTime') st.burnTime = Number(Math.max(0, value).toFixed(2));
+      else if (field === 'seatingDepth') design.seatingDepth = toIntMm(value, 0);
     }
   };
 
@@ -610,6 +617,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       };
       setVal('length', st.length);
       setVal('diameter', st.diameter);
+      if (sel.index === 0) setVal('seatingDepth', design.seatingDepth);
       if (st.type === 'rocket') setVal('burnTime', st.burnTime ?? 1.0);
     }
   };
@@ -617,7 +625,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   const openInlineMaterialDropdown = (dim: BlueprintDimension, sel: SelectionTarget): void => {
     const wrap = container.querySelector<HTMLElement>('.cad-canvas-wrap');
     if (!wrap) return;
-    wrap.querySelector('#lab-inline-mat-select')?.remove();
+    wrap.querySelector('#lab-inline-mat-menu')?.remove();
 
     let currentMat = 'Steel_RHA';
     if (sel.kind === 'layer') {
@@ -631,41 +639,58 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       currentMat = st.material;
     }
 
-    const selectEl = document.createElement('select');
-    selectEl.id = 'lab-inline-mat-select';
-    selectEl.innerHTML = renderMatOptions(currentMat);
-    selectEl.style.position = 'absolute';
-    selectEl.style.left = `${Math.max(4, Math.round(dim.hitRect.x))}px`;
-    selectEl.style.top = `${Math.max(4, Math.round(dim.hitRect.y))}px`;
-    selectEl.style.zIndex = '20';
-    wrap.appendChild(selectEl);
+    const menu = document.createElement('div');
+    menu.id = 'lab-inline-mat-menu';
+    menu.className = 'inline-mat-menu';
 
+    const maxLeft = Math.max(4, wrap.clientWidth - 175);
+    const maxTop = Math.max(4, wrap.clientHeight - 190);
+    menu.style.left = `${Math.min(maxLeft, Math.max(4, Math.round(dim.hitRect.x)))}px`;
+    menu.style.top = `${Math.min(maxTop, Math.max(4, Math.round(dim.hitRect.y + dim.hitRect.h + 2)))}px`;
+
+    for (const m of ctx.materials) {
+      const item = document.createElement('div');
+      item.className = `inline-mat-item${m.id === currentMat ? ' active' : ''}`;
+      item.innerHTML = `<span class="inline-mat-swatch" style="background:${escapeHtml(m.color)}"></span><span>${escapeHtml(m.name)}</span>`;
+      item.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        ctx.history.pushSnapshot(design);
+        if (sel.kind === 'layer') {
+          const l = design.layers[sel.index];
+          if (l) {
+            if (l.kind === 'solid') l.material = m.id;
+            else if (dim.field === 'linerMaterial') l.linerMaterial = m.id;
+            else l.chargeMaterial = m.id;
+          }
+        } else {
+          const st = design.propulsion[sel.index];
+          if (st) st.material = m.id;
+        }
+        close();
+        ctx.onRequestFullRender();
+      });
+      menu.appendChild(item);
+    }
+
+    const onOutside = (ev: PointerEvent) => {
+      if (!menu.contains(ev.target as Node)) close();
+    };
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') close();
+    };
     const close = () => {
-      selectEl.remove();
+      menu.remove();
+      window.removeEventListener('pointerdown', onOutside, true);
+      window.removeEventListener('keydown', onEsc, true);
     };
 
-    selectEl.addEventListener('change', () => {
-      ctx.history.pushSnapshot(design);
-      if (sel.kind === 'layer') {
-        const l = design.layers[sel.index];
-        if (l) {
-          if (l.kind === 'solid') l.material = selectEl.value;
-          else if (dim.field === 'linerMaterial') l.linerMaterial = selectEl.value;
-          else l.chargeMaterial = selectEl.value;
-        }
-      } else {
-        const st = design.propulsion[sel.index];
-        if (st) st.material = selectEl.value;
-      }
-      close();
-      ctx.onRequestFullRender();
+    wrap.appendChild(menu);
+    // Defer outside listener so current click doesn't close immediately
+    requestAnimationFrame(() => {
+      window.addEventListener('pointerdown', onOutside, true);
+      window.addEventListener('keydown', onEsc, true);
     });
-
-    selectEl.addEventListener('blur', close);
-    selectEl.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') close();
-    });
-    selectEl.focus();
   };
 
   const refreshCanvasAndStatus = (): void => {
@@ -762,25 +787,30 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   container.querySelector('#lab-undo')?.addEventListener('click', () => ctx.onUndo());
   container.querySelector('#lab-redo')?.addEventListener('click', () => ctx.onRedo());
   container.querySelector('#lab-zoom-in')?.addEventListener('click', () => {
-    ctx.onZoomChange(Math.min(6, ctx.zoom * 1.25));
+    ctx.zoom = Math.min(6, ctx.zoom * 1.25);
+    ctx.onZoomChange(ctx.zoom);
     refreshCanvasAndStatus();
   });
   container.querySelector('#lab-zoom-out')?.addEventListener('click', () => {
-    ctx.onZoomChange(Math.max(0.25, ctx.zoom / 1.25));
+    ctx.zoom = Math.max(0.25, ctx.zoom / 1.25);
+    ctx.onZoomChange(ctx.zoom);
     refreshCanvasAndStatus();
   });
   container.querySelector('#lab-zoom-fit')?.addEventListener('click', () => {
+    ctx.zoom = 1;
     ctx.onZoomChange(1);
     lab.panX = 0;
     lab.panY = 0;
     refreshCanvasAndStatus();
   });
   container.querySelector<HTMLInputElement>('#lab-chk-grid')?.addEventListener('change', (e) => {
-    ctx.onGridChange((e.target as HTMLInputElement).checked);
+    ctx.showGrid = (e.target as HTMLInputElement).checked;
+    ctx.onGridChange(ctx.showGrid);
     refreshCanvasAndStatus();
   });
   container.querySelector<HTMLInputElement>('#lab-chk-dims')?.addEventListener('change', (e) => {
-    ctx.onDimsChange((e.target as HTMLInputElement).checked);
+    ctx.showDimensions = (e.target as HTMLInputElement).checked;
+    ctx.onDimsChange(ctx.showDimensions);
     refreshCanvasAndStatus();
   });
   container.querySelector<HTMLInputElement>('#lab-chk-bp')?.addEventListener('change', (e) => {
@@ -853,8 +883,8 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     canvasEl.addEventListener('contextmenu', (e) => e.preventDefault());
 
     canvasEl.addEventListener('pointerdown', (e) => {
-      // Dismiss any open inline material select
-      container.querySelector('#lab-inline-mat-select')?.remove();
+      // Dismiss any open inline material menu
+      container.querySelector('#lab-inline-mat-menu')?.remove();
 
       if (e.button === 1 || e.button === 2) {
         isPanning = true;
@@ -877,6 +907,8 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
           if (hitDim) {
             const sel = lab.selection.items[0];
             if (hitDim.controlMode === 'material') {
+              e.preventDefault();
+              e.stopPropagation();
               openInlineMaterialDropdown(hitDim, sel);
               return;
             }
@@ -1032,7 +1064,8 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       (e) => {
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-        ctx.onZoomChange(Math.max(0.25, Math.min(6, ctx.zoom * factor)));
+        ctx.zoom = Math.max(0.25, Math.min(6, ctx.zoom * factor));
+        ctx.onZoomChange(ctx.zoom);
         refreshCanvasAndStatus();
       },
       { passive: false },
@@ -1310,6 +1343,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       if (field === 'diameter') st.diameter = toIntMm(Number(target.value), 1);
       else if (field === 'length') st.length = toIntMm(Number(target.value), 1);
       else if (field === 'burnTime') st.burnTime = Number(target.value);
+      else if (field === 'seatingDepth') design.seatingDepth = toIntMm(Number(target.value), 0);
       refreshCanvasAndStatus();
     });
     singleStageForm.addEventListener('change', (e) => {

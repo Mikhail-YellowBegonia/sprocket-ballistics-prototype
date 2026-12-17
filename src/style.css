@@ -618,3 +618,51 @@ dialog.json-dialog textarea {
   padding: 4px 6px;
   margin-bottom: 6px;
 }
+
+/* --- Inline Blueprint Material Picker Menu --- */
+.inline-mat-menu {
+  position: absolute;
+  z-index: 30;
+  min-width: 165px;
+  max-height: 185px;
+  overflow-y: auto;
+  background: #ffffff;
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #404040;
+  border-bottom: 1px solid #404040;
+  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.25);
+  padding: 2px;
+}
+
+.inline-mat-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.inline-mat-item:hover {
+  background: #0a246a;
+  color: #ffffff;
+}
+
+.inline-mat-item.active {
+  font-weight: bold;
+  background: #e6eff8;
+}
+
+.inline-mat-item.active:hover {
+  background: #0a246a;
+  color: #ffffff;
+}
+
+.inline-mat-swatch {
+  width: 10px;
+  height: 10px;
+  border: 1px solid #222222;
+  flex-shrink: 0;
+}
