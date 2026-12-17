@@ -26,6 +26,7 @@ import {
   renderSelectionLab,
   type SelectionLabState,
 } from './selectionLab';
+import { DesignHistory } from '../model/history';
 import { emptySelection } from '../model/selection';
 
 const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots', 'void'];
@@ -212,6 +213,7 @@ export function mountApp(root: HTMLElement): void {
   const initialLibrary = AMMO_PRESETS.map((p) => cloneDesign(p.design));
 
   const pickBuffer = new AmmoPickBuffer();
+  const history = new DesignHistory(30);
   let labHandle: { refreshCanvasAndStatus: () => void } | null = null;
 
   const state: AppState = {
@@ -701,6 +703,7 @@ export function mountApp(root: HTMLElement): void {
           showDimensions: state.showDimensions,
           lab: state.lab,
           pickBuffer,
+          history,
           onZoomChange: (z) => {
             state.zoom = z;
           },
@@ -718,6 +721,22 @@ export function mountApp(root: HTMLElement): void {
               .forEach((opt) => {
                 opt.textContent = cur.name;
               });
+          },
+          onUndo: () => {
+            const cur = getActiveDesign();
+            const prev = history.undo(cur);
+            if (!prev) return;
+            const idx = state.library.findIndex((r) => r.id === cur.id);
+            if (idx >= 0) state.library[idx] = prev;
+            renderFull();
+          },
+          onRedo: () => {
+            const cur = getActiveDesign();
+            const next = history.redo(cur);
+            if (!next) return;
+            const idx = state.library.findIndex((r) => r.id === cur.id);
+            if (idx >= 0) state.library[idx] = next;
+            renderFull();
           },
           onRequestFullRender: () => renderFull(),
         });
@@ -753,6 +772,7 @@ export function mountApp(root: HTMLElement): void {
     root.querySelector<HTMLSelectElement>('#round-select')?.addEventListener('change', (e) => {
       state.activeRoundId = (e.target as HTMLSelectElement).value;
       state.zoom = 1;
+      history.clear();
       state.lab.selection = emptySelection();
       state.lab.hover = null;
       state.lab.panX = 0;
@@ -1202,6 +1222,34 @@ export function mountApp(root: HTMLElement): void {
     }
     refreshPreviewOnly();
   }
+
+  window.addEventListener('keydown', (e) => {
+    if (state.mode !== 'lab') return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      const cur = getActiveDesign();
+      const prev = history.undo(cur);
+      if (prev) {
+        const idx = state.library.findIndex((r) => r.id === cur.id);
+        if (idx >= 0) state.library[idx] = prev;
+        renderFull();
+      }
+    } else if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))
+    ) {
+      e.preventDefault();
+      const cur = getActiveDesign();
+      const next = history.redo(cur);
+      if (next) {
+        const idx = state.library.findIndex((r) => r.id === cur.id);
+        if (idx >= 0) state.library[idx] = next;
+        renderFull();
+      }
+    }
+  });
 
   window.addEventListener('resize', () => {
     if (state.mode === 'lab') {

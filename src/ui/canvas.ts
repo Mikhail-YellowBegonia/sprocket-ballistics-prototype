@@ -8,13 +8,29 @@ import type {
 import { VOID_MATERIAL_ID } from '../model/materials';
 import type { SelectionTarget } from '../model/selection';
 import type { AmmoDesign, HatchPattern, Material } from '../model/types';
+import {
+  buildBlueprintDimensions,
+  drawBlueprintDimensions,
+  type BlueprintDimension,
+} from './dimensions';
+
+export interface LockedViewportTransform {
+  scale: number;
+  startX: number;
+  centerY: number;
+  zMax: number;
+}
 
 export interface RenderOptions {
   zoom: number;
   panX?: number;
   panY?: number;
+  /** Freeze viewport transform during interactive drags to prevent fitScale oscillation */
+  lockedTransform?: LockedViewportTransform | null;
   showGrid: boolean;
   showDimensions: boolean;
+  /** Phase A: render blueprint dimensions for single selected object */
+  showBlueprintDimensions?: boolean;
   traitLabels: string[];
   datumLabel: string;
   tipLabel: string;
@@ -33,6 +49,7 @@ export interface CanvasViewportMetrics {
   zMax: number;
   startX: number;
   centerY: number;
+  dimensions: BlueprintDimension[];
   screenToWorld: (cssX: number, cssY: number) => { z: number; r: number };
 }
 
@@ -585,7 +602,7 @@ function drawHighlightTarget(
 
 export function renderAmmoCanvas(
   canvas: HTMLCanvasElement,
-  _design: AmmoDesign,
+  design: AmmoDesign,
   geom: ComputedGeometry,
   materialMap: Map<string, Material>,
   opts: RenderOptions,
@@ -599,23 +616,29 @@ export function renderAmmoCanvas(
     canvas.height = Math.round(cssH * dpr);
   }
 
-  const { zMin, zMax, rMax } = geom.bounds;
-  const spanZ = Math.max(10, zMax - zMin);
+  const { zMin, zMax: geomZMax, rMax } = geom.bounds;
+  const spanZ = Math.max(10, geomZMax - zMin);
   const spanR = Math.max(10, rMax * 2);
 
-  const padLeft = 44;
-  const padRight = 44;
-  const padTop = 52;
-  const padBottom = 64;
+  const padLeft = 56;
+  const padRight = 56;
+  const padTop = 76;
+  const padBottom = 72;
   const availW = Math.max(80, cssW - padLeft - padRight);
   const availH = Math.max(60, cssH - padTop - padBottom);
 
   const fitScale = Math.min(availW / spanZ, availH / spanR);
-  const scale = fitScale * Math.max(0.25, Math.min(6, opts.zoom));
-
+  const scale = opts.lockedTransform
+    ? opts.lockedTransform.scale
+    : fitScale * Math.max(0.25, Math.min(6, opts.zoom));
+  const zMax = opts.lockedTransform ? opts.lockedTransform.zMax : geomZMax;
   const drawW = spanZ * scale;
-  const startX = padLeft + (availW - drawW) / 2 + (opts.panX ?? 0);
-  const centerY = padTop + availH / 2 + (opts.panY ?? 0);
+  const startX = opts.lockedTransform
+    ? opts.lockedTransform.startX
+    : padLeft + (availW - drawW) / 2 + (opts.panX ?? 0);
+  const centerY = opts.lockedTransform
+    ? opts.lockedTransform.centerY
+    : padTop + availH / 2 + (opts.panY ?? 0);
 
   const toX = (z: number) => startX + (zMax - z) * scale;
   const toY = (r: number) => centerY - r * scale;
@@ -627,6 +650,7 @@ export function renderAmmoCanvas(
     zMax,
     startX,
     centerY,
+    dimensions: [],
     screenToWorld: (cssX: number, cssY: number) => ({
       z: zMax - (cssX - startX) / scale,
       r: (centerY - cssY) / scale,
@@ -719,6 +743,19 @@ export function renderAmmoCanvas(
   ctx.stroke();
   ctx.restore();
 
+  // Phase A: Single-selection Blueprint Dimensions
+  const showBlueprint =
+    Boolean(opts.showBlueprintDimensions) && selectedList.length === 1;
+  if (showBlueprint) {
+    const bpDims = buildBlueprintDimensions(design, geom, selectedList[0], {
+      toX,
+      toY,
+      scale,
+    });
+    metrics.dimensions = bpDims;
+    drawBlueprintDimensions(ctx, bpDims);
+  }
+
   // Orientation & Dimensions
   ctx.font = '11px Tahoma, "Segoe UI", sans-serif';
   ctx.textAlign = 'left';
@@ -728,32 +765,35 @@ export function renderAmmoCanvas(
   ctx.fillText(`${opts.breechLabel} ▶`, cssW - 10, 16);
 
   if (opts.showDimensions) {
-    const xTip = toX(zMax);
-    const xBreech = toX(zMin);
-    const dimY = 30;
+    if (!showBlueprint) {
+      const xTip = toX(geomZMax);
+      const xBreech = toX(zMin);
+      const dimY = 30;
 
-    ctx.strokeStyle = '#222222';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(xTip, dimY - 4);
-    ctx.lineTo(xTip, dimY + 4);
-    ctx.moveTo(xBreech, dimY - 4);
-    ctx.lineTo(xBreech, dimY + 4);
-    ctx.moveTo(xTip, dimY);
-    ctx.lineTo(xBreech, dimY);
-    ctx.stroke();
+      ctx.strokeStyle = '#222222';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xTip, dimY - 4);
+      ctx.lineTo(xTip, dimY + 4);
+      ctx.moveTo(xBreech, dimY - 4);
+      ctx.lineTo(xBreech, dimY + 4);
+      ctx.moveTo(xTip, dimY);
+      ctx.lineTo(xBreech, dimY);
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      const totalText = `${geom.summary.totalLength} mm`;
+      const textW = ctx.measureText(totalText).width + 8;
+      const midX = (xTip + xBreech) / 2;
+      ctx.fillStyle = CANVAS_BG;
+      ctx.fillRect(midX - textW / 2, dimY - 7, textW, 13);
+      ctx.fillStyle = '#111111';
+      ctx.fillText(totalText, midX, dimY + 4);
+    }
 
     ctx.textAlign = 'center';
-    const totalText = `${geom.summary.totalLength} mm`;
-    const textW = ctx.measureText(totalText).width + 8;
-    const midX = (xTip + xBreech) / 2;
-    ctx.fillStyle = CANVAS_BG;
-    ctx.fillRect(midX - textW / 2, dimY - 7, textW, 13);
-    ctx.fillStyle = '#111111';
-    ctx.fillText(totalText, midX, dimY + 4);
-
     ctx.fillStyle = '#a02020';
-    ctx.fillText(opts.datumLabel, datumX, cssH - padBottom + 28);
+    ctx.fillText(opts.datumLabel, datumX, cssH - padBottom + 34);
 
     const gridStep = chooseGridStep(scale);
     const barPx = gridStep * scale;

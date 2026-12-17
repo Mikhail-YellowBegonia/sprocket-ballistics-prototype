@@ -24,6 +24,7 @@ import {
   type SelectionState,
   type SelectionTarget,
 } from '../model/selection';
+import { DesignHistory } from '../model/history';
 import type {
   AmmoDesign,
   FuzeType,
@@ -45,6 +46,7 @@ export interface SelectionLabState {
   leftCollapsed: boolean;
   rightCollapsed: boolean;
   showHitboxDebug: boolean;
+  showBlueprintDims: boolean;
   hitboxInflatePx: number;
   panX: number;
   panY: number;
@@ -58,6 +60,7 @@ export function createSelectionLabState(): SelectionLabState {
     leftCollapsed: false,
     rightCollapsed: false,
     showHitboxDebug: false,
+    showBlueprintDims: true,
     hitboxInflatePx: 4,
     panX: 0,
     panY: 0,
@@ -74,10 +77,13 @@ export interface SelectionLabContext {
   showDimensions: boolean;
   lab: SelectionLabState;
   pickBuffer: AmmoPickBuffer;
+  history: DesignHistory;
   onZoomChange: (zoom: number) => void;
   onGridChange: (show: boolean) => void;
   onDimsChange: (show: boolean) => void;
   onDesignNameChange: (name: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
   onRequestFullRender: () => void;
 }
 
@@ -452,13 +458,17 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
 
       <div class="cad-center">
         <div class="cad-viewport-bar">
+          <button id="lab-undo" class="small-btn" ${ctx.history.canUndo() ? '' : 'disabled'} title="Ctrl+Z">${tr('lab_undo')}</button>
+          <button id="lab-redo" class="small-btn" ${ctx.history.canRedo() ? '' : 'disabled'} title="Ctrl+Y">${tr('lab_redo')}</button>
+          <span class="toolbar-sep"></span>
           <button id="lab-zoom-in" class="small-btn">+</button>
           <button id="lab-zoom-out" class="small-btn">-</button>
           <button id="lab-zoom-fit" class="small-btn">${tr('btn_fit')}</button>
           <label><input id="lab-chk-grid" type="checkbox" ${ctx.showGrid ? 'checked' : ''} /> ${tr('chk_grid')}</label>
           <label><input id="lab-chk-dims" type="checkbox" ${ctx.showDimensions ? 'checked' : ''} /> ${tr('chk_dims')}</label>
+          <label><input id="lab-chk-bp" type="checkbox" ${lab.showBlueprintDims ? 'checked' : ''} /> <strong>${tr('lab_blueprint_dims')}</strong></label>
           <span class="toolbar-sep"></span>
-          <label><input id="lab-chk-hitbox" type="checkbox" ${lab.showHitboxDebug ? 'checked' : ''} /> <strong>${tr('lab_hitbox_debug')}</strong></label>
+          <label><input id="lab-chk-hitbox" type="checkbox" ${lab.showHitboxDebug ? 'checked' : ''} /> ${tr('lab_hitbox_debug')}</label>
           <label>${tr('lab_inflate')}
             <select id="lab-sel-inflate">
               <option value="0" ${lab.hitboxInflatePx === 0 ? 'selected' : ''}>0 px</option>
@@ -506,6 +516,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         panY: lab.panY,
         showGrid: ctx.showGrid,
         showDimensions: ctx.showDimensions,
+        showBlueprintDimensions: lab.showBlueprintDims,
         traitLabels: buildTraitLabels(),
         datumLabel: tr('canvas_datum'),
         tipLabel: tr('canvas_tip'),
@@ -579,6 +590,8 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   });
 
   // --- Bind Viewport Toolbar ---
+  container.querySelector('#lab-undo')?.addEventListener('click', () => ctx.onUndo());
+  container.querySelector('#lab-redo')?.addEventListener('click', () => ctx.onRedo());
   container.querySelector('#lab-zoom-in')?.addEventListener('click', () => {
     ctx.onZoomChange(Math.min(6, ctx.zoom * 1.25));
     refreshCanvasAndStatus();
@@ -599,6 +612,10 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   });
   container.querySelector<HTMLInputElement>('#lab-chk-dims')?.addEventListener('change', (e) => {
     ctx.onDimsChange((e.target as HTMLInputElement).checked);
+    refreshCanvasAndStatus();
+  });
+  container.querySelector<HTMLInputElement>('#lab-chk-bp')?.addEventListener('change', (e) => {
+    lab.showBlueprintDims = (e.target as HTMLInputElement).checked;
     refreshCanvasAndStatus();
   });
   container.querySelector<HTMLInputElement>('#lab-chk-hitbox')?.addEventListener('change', (e) => {
@@ -711,6 +728,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   // --- Bind Outliner ---
   container.querySelector('#lab-add-solid')?.addEventListener('click', () => {
     if (design.layers.length >= MAX_WARHEAD_LAYERS) return;
+    ctx.history.pushSnapshot(design);
     design.layers.push({
       kind: 'solid',
       name: `Layer ${design.layers.length + 1}`,
@@ -728,6 +746,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
 
   container.querySelector('#lab-add-heat')?.addEventListener('click', () => {
     if (design.layers.length >= MAX_WARHEAD_LAYERS) return;
+    ctx.history.pushSnapshot(design);
     const layer: ShapedChargeLayer = {
       kind: 'shaped_charge',
       name: 'HEAT Charge',
@@ -749,6 +768,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   });
 
   container.querySelector('#lab-add-rocket')?.addEventListener('click', () => {
+    ctx.history.pushSnapshot(design);
     const firstPropIdx = design.propulsion.findIndex((s) => s.type === 'propellant');
     const insertIdx = firstPropIdx === -1 ? design.propulsion.length : firstPropIdx;
     const refD = computeGeometry(design).summary.warheadRefDiameter || 75;
@@ -764,6 +784,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   });
 
   container.querySelector('#lab-add-prop')?.addEventListener('click', () => {
+    ctx.history.pushSnapshot(design);
     const refD = computeGeometry(design).summary.warheadRefDiameter || 75;
     design.propulsion.push({
       type: 'propellant',
@@ -1002,6 +1023,10 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
       if (!btn) return;
 
+      // Handle batch clicks with undo snapshot
+      if (btn.dataset.blact || btn.dataset.blstart || btn.dataset.bldiam || btn.id) {
+        ctx.history.pushSnapshot(design);
+      }
       if (btn.dataset.blact === 'en_on') {
         batchSetLayerEnabled(design, indices, true);
         ctx.onRequestFullRender();
@@ -1044,6 +1069,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
     batchStage.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button');
       if (!btn) return;
+      ctx.history.pushSnapshot(design);
       if (btn.id === 'lab-batch-smat-apply') {
         const sel = batchStage.querySelector<HTMLSelectElement>('#lab-batch-smat-sel');
         if (sel) batchSetStageMaterial(design, indices, sel.value);
