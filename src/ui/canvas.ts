@@ -572,16 +572,11 @@ function drawHighlightTarget(
   }
 
   if (style === 'hover') {
-    ctx.fillStyle = 'rgba(0, 120, 215, 0.14)';
-    ctx.fill();
-    ctx.strokeStyle = '#0078d7';
+    ctx.strokeStyle = 'rgba(240, 140, 20, 0.72)';
     ctx.lineWidth = 2;
-    ctx.setLineDash([5, 3]);
     ctx.stroke();
   } else {
-    ctx.fillStyle = 'rgba(255, 102, 0, 0.18)';
-    ctx.fill();
-    ctx.strokeStyle = '#ff5500';
+    ctx.strokeStyle = '#e63b10';
     ctx.lineWidth = 2.2;
     ctx.stroke();
   }

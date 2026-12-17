@@ -452,18 +452,34 @@ dialog.json-dialog textarea {
 
 .cad-status-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 12px;
-  padding: 3px 8px;
+  height: 24px;
+  padding: 0 8px;
   background: #d4d0c8;
   border-top: 1px solid #808080;
   font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.status-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-cell.hover-cell {
+  flex: 1;
+  min-width: 0;
 }
 
 .status-cell.mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  min-width: 150px;
+  min-width: 145px;
+  flex-shrink: 0;
 }
 
 /* --- Outliner --- */

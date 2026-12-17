@@ -561,7 +561,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
             : `<span class="diag-ok">OK</span>`;
       statusBar.innerHTML = `
         <span class="status-cell mono">${coordStr}</span>
-        <span class="status-cell">${tr('lab_status_hover')}: <strong>${escapeHtml(hoverStr)}</strong></span>
+        <span class="status-cell hover-cell">${tr('lab_status_hover')}: <strong>${escapeHtml(hoverStr)}</strong></span>
         <span class="status-cell">${tr('lab_status_sel')}: <strong>${lab.selection.items.length}</strong></span>
         <span class="status-cell">${diagBadge}</span>
       `;
