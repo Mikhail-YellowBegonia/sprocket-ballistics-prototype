@@ -41,20 +41,28 @@ export interface SolidWarheadLayer {
   material: string; // Material.id (can be 'Void')
 }
 
-export interface LinerWarheadLayer {
-  kind: 'liner';
+/**
+ * Atomic compound layer coupling an explosive charge (Tail + Body, flat front)
+ * with a superellipse metallic liner whose mouth is strictly aligned to the
+ * front face of the charge (z_mouth = start + tail.length + body.length)
+ * and whose depth is strictly clamped to [1, body.length].
+ */
+export interface ShapedChargeLayer {
+  kind: 'shaped_charge';
   name: string;
   enabled: boolean;
   discarding: boolean;
-  start: number; // integer mm (apex z, rear-most point of liner)
-  depth: number; // integer mm (axial depth to open mouth at start + depth)
-  diameter: number; // integer mm (mouth outer diameter)
-  thickness: number; // integer mm (>= 1)
-  shape: number; // superellipse n in [0.4, 2.5]: <1 trumpet, 1 cone, 2 hemisphere
-  material: string; // Material.id
+  start: number; // integer mm from warhead base (z = 0)
+  tail: TailSegment;
+  body: BodySegment;
+  chargeMaterial: string; // Material.id for explosive charge
+  linerDepth: number; // integer mm, strictly clamped to [1, body.length]
+  linerThickness: number; // integer mm, clamped to reasonable range [1, max]
+  linerShape: number; // superellipse n in [0.4, 2.5]: <1 trumpet, 1 cone, 2 hemisphere
+  linerMaterial: string; // Material.id for liner
 }
 
-export type WarheadLayer = SolidWarheadLayer | LinerWarheadLayer;
+export type WarheadLayer = SolidWarheadLayer | ShapedChargeLayer;
 
 export type PropulsionType = 'rocket' | 'propellant';
 

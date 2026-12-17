@@ -1,6 +1,6 @@
 import type {
   ComputedGeometry,
-  ComputedLinerLayer,
+  ComputedShapedChargeLayer,
   ProfilePoint,
 } from '../model/geometry';
 import { VOID_MATERIAL_ID } from '../model/materials';
@@ -118,57 +118,56 @@ function drawSymmetricProfile(
   ctx.restore();
 }
 
-function drawLinerBand(
+function drawShapedChargeLayer(
   ctx: CanvasRenderingContext2D,
-  liner: ComputedLinerLayer,
+  sc: ComputedShapedChargeLayer,
   toX: (z: number) => number,
   toY: (r: number) => number,
-  fillStyle: string | CanvasPattern,
+  chargeFill: string | CanvasPattern,
+  linerFill: string | CanvasPattern,
   voidFill: string | CanvasPattern,
   dashed = false,
 ): void {
-  const { outerCurve, innerCurve, innerVoidProfile } = liner;
-  if (outerCurve.length < 2) return;
+  // 1. Draw explosive charge body (Tail + Body, flat front at zMouth)
+  drawSymmetricProfile(ctx, sc.chargeProfile, toX, toY, chargeFill, OUTLINE_COLOR, dashed);
 
-  // 1. Clear interior hollow cone to Void automatically
-  if (innerVoidProfile.length >= 2) {
-    drawSymmetricProfile(ctx, innerVoidProfile, toX, toY, voidFill, null, false);
+  // 2. Clear interior hollow cone of liner to Void
+  if (sc.linerVoidProfile.length >= 2) {
+    drawSymmetricProfile(ctx, sc.linerVoidProfile, toX, toY, voidFill, null, false);
   }
 
-  // 2. Draw liner wall as a single closed symmetric polygon
+  // 3. Draw liner wall as a single closed symmetric polygon
+  const { linerOuterCurve, linerInnerCurve } = sc;
+  if (linerOuterCurve.length < 2) return;
+
   ctx.save();
   ctx.beginPath();
-  if (innerCurve.length >= 2) {
-    // Upper outer: apex -> mouth
-    ctx.moveTo(toX(outerCurve[0].z), toY(outerCurve[0].r));
-    for (let i = 1; i < outerCurve.length; i++) {
-      ctx.lineTo(toX(outerCurve[i].z), toY(outerCurve[i].r));
+  if (linerInnerCurve.length >= 2) {
+    ctx.moveTo(toX(linerOuterCurve[0].z), toY(linerOuterCurve[0].r));
+    for (let i = 1; i < linerOuterCurve.length; i++) {
+      ctx.lineTo(toX(linerOuterCurve[i].z), toY(linerOuterCurve[i].r));
     }
-    // Upper inner: mouth -> inner apex
-    for (let i = innerCurve.length - 1; i >= 0; i--) {
-      ctx.lineTo(toX(innerCurve[i].z), toY(innerCurve[i].r));
+    for (let i = linerInnerCurve.length - 1; i >= 0; i--) {
+      ctx.lineTo(toX(linerInnerCurve[i].z), toY(linerInnerCurve[i].r));
     }
-    // Lower inner: inner apex -> mouth
-    for (let i = 1; i < innerCurve.length; i++) {
-      ctx.lineTo(toX(innerCurve[i].z), toY(-innerCurve[i].r));
+    for (let i = 1; i < linerInnerCurve.length; i++) {
+      ctx.lineTo(toX(linerInnerCurve[i].z), toY(-linerInnerCurve[i].r));
     }
-    // Lower outer: mouth -> apex
-    for (let i = outerCurve.length - 1; i >= 0; i--) {
-      ctx.lineTo(toX(outerCurve[i].z), toY(-outerCurve[i].r));
+    for (let i = linerOuterCurve.length - 1; i >= 0; i--) {
+      ctx.lineTo(toX(linerOuterCurve[i].z), toY(-linerOuterCurve[i].r));
     }
   } else {
-    // Degenerate thick liner -> solid plug fail-safe
-    ctx.moveTo(toX(outerCurve[0].z), toY(outerCurve[0].r));
-    for (let i = 1; i < outerCurve.length; i++) {
-      ctx.lineTo(toX(outerCurve[i].z), toY(outerCurve[i].r));
+    ctx.moveTo(toX(linerOuterCurve[0].z), toY(linerOuterCurve[0].r));
+    for (let i = 1; i < linerOuterCurve.length; i++) {
+      ctx.lineTo(toX(linerOuterCurve[i].z), toY(linerOuterCurve[i].r));
     }
-    for (let i = outerCurve.length - 1; i >= 0; i--) {
-      ctx.lineTo(toX(outerCurve[i].z), toY(-outerCurve[i].r));
+    for (let i = linerOuterCurve.length - 1; i >= 0; i--) {
+      ctx.lineTo(toX(linerOuterCurve[i].z), toY(-linerOuterCurve[i].r));
     }
   }
   ctx.closePath();
 
-  ctx.fillStyle = fillStyle;
+  ctx.fillStyle = linerFill;
   ctx.fill();
   ctx.strokeStyle = OUTLINE_COLOR;
   ctx.lineWidth = 1;
@@ -297,16 +296,34 @@ function drawRoundAt(
 
   // 2. Warhead Layers in array order (later overrides earlier)
   for (const wl of geom.warheadLayers) {
-    const mat = getMat(wl.layer.material);
-    const isVoid = wl.isVoid || mat.id === VOID_MATERIAL_ID || mat.isVoid === true;
-    const fill = isVoid ? voidFill : createFillStyle(ctx, mat.color, mat.hatch);
-    const strokeColor = isVoid ? '#7a8e96' : OUTLINE_COLOR;
-    const dashed = isVoid || wl.layer.discarding;
-
     if (wl.kind === 'solid') {
+      const mat = getMat(wl.layer.material);
+      const isVoid = wl.isVoid || mat.id === VOID_MATERIAL_ID || mat.isVoid === true;
+      const fill = isVoid ? voidFill : createFillStyle(ctx, mat.color, mat.hatch);
+      const strokeColor = isVoid ? '#7a8e96' : OUTLINE_COLOR;
+      const dashed = isVoid || wl.layer.discarding;
       drawSymmetricProfile(ctx, wl.profile, toX, toY, fill, strokeColor, dashed);
     } else {
-      drawLinerBand(ctx, wl, toX, toY, fill, voidFill, wl.layer.discarding);
+      const chargeMat = getMat(wl.layer.chargeMaterial);
+      const linerMat = getMat(wl.layer.linerMaterial);
+      const chargeFill =
+        chargeMat.id === VOID_MATERIAL_ID || chargeMat.isVoid
+          ? voidFill
+          : createFillStyle(ctx, chargeMat.color, chargeMat.hatch);
+      const linerFill =
+        linerMat.id === VOID_MATERIAL_ID || linerMat.isVoid
+          ? voidFill
+          : createFillStyle(ctx, linerMat.color, linerMat.hatch);
+      drawShapedChargeLayer(
+        ctx,
+        wl,
+        toX,
+        toY,
+        chargeFill,
+        linerFill,
+        voidFill,
+        wl.layer.discarding,
+      );
     }
   }
 

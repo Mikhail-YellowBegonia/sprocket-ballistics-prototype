@@ -1,6 +1,7 @@
 import { t, type I18nKey, type Locale } from '../i18n';
 import {
   computeGeometry,
+  enforceShapedChargeConstraints,
   MAX_WARHEAD_LAYERS,
   toIntMm,
   toSignedIntMm,
@@ -13,9 +14,9 @@ import type {
   AmmoDesign,
   FuzeType,
   HatchPattern,
-  LinerWarheadLayer,
   Material,
   PropulsionType,
+  ShapedChargeLayer,
   SolidWarheadLayer,
   WarheadLayer,
 } from '../model/types';
@@ -112,20 +113,32 @@ function normalizeImportedDesign(
     };
   };
 
-  const parseLiner = (src: unknown, fallbackName: string): LinerWarheadLayer => {
+  const parseShapedCharge = (src: unknown, fallbackName: string): ShapedChargeLayer => {
     const s = (src ?? {}) as Record<string, unknown>;
-    return {
-      kind: 'liner',
+    const tail = (s.tail ?? {}) as Record<string, unknown>;
+    const body = (s.body ?? {}) as Record<string, unknown>;
+    const layer: ShapedChargeLayer = {
+      kind: 'shaped_charge',
       name: typeof s.name === 'string' ? s.name : fallbackName,
       enabled: typeof s.enabled === 'boolean' ? s.enabled : true,
       discarding: Boolean(s.discarding),
-      start: toSignedIntMm(Number(s.start ?? 40)),
-      depth: toIntMm(Number(s.depth ?? 60), 1),
-      diameter: toIntMm(Number(s.diameter ?? 65), 1),
-      thickness: toIntMm(Number(s.thickness ?? 2), 1),
-      shape: Number(s.shape ?? 1.0) || 1.0,
-      material: String(s.material ?? 'Copper'),
+      start: toSignedIntMm(Number(s.start ?? 20)),
+      tail: {
+        length: toIntMm(Number(tail.length ?? 0)),
+        shape: Number(tail.shape ?? 1.0) || 1.0,
+      },
+      body: {
+        length: toIntMm(Number(body.length ?? s.depth ?? 100), 1),
+        diameter: toIntMm(Number(body.diameter ?? s.diameter ?? 65), 4),
+      },
+      chargeMaterial: String(s.chargeMaterial ?? 'Picric_Acid'),
+      linerDepth: toIntMm(Number(s.linerDepth ?? s.depth ?? 70), 1),
+      linerThickness: toIntMm(Number(s.linerThickness ?? s.thickness ?? 2), 1),
+      linerShape: Number(s.linerShape ?? s.shape ?? 1.0) || 1.0,
+      linerMaterial: String(s.linerMaterial ?? s.material ?? 'Copper'),
     };
+    enforceShapedChargeConstraints(layer);
+    return layer;
   };
 
   let layers: WarheadLayer[] = [];
@@ -133,7 +146,9 @@ function normalizeImportedDesign(
   if (Array.isArray(obj.layers)) {
     layers = obj.layers.map((item, i) => {
       const rec = (item ?? {}) as Record<string, unknown>;
-      if (rec.kind === 'liner') return parseLiner(rec, `Liner ${i + 1}`);
+      if (rec.kind === 'shaped_charge' || rec.kind === 'liner') {
+        return parseShapedCharge(rec, `HEAT Charge ${i + 1}`);
+      }
       return parseSolid(rec, `Layer ${i + 1}`);
     });
   } else {
@@ -330,6 +345,10 @@ export function mountApp(root: HTMLElement): void {
   }
 
   function renderLayerRow(layer: WarheadLayer, idx: number, total: number): string {
+    const isSC = layer.kind === 'shaped_charge';
+    const primaryMat = isSC ? layer.chargeMaterial : layer.material;
+    const maxThick = isSC ? Math.max(1, Math.min(20, Math.floor(layer.body.diameter / 4))) : 1;
+
     const geomCells =
       layer.kind === 'solid'
         ? `
@@ -346,15 +365,25 @@ export function mountApp(root: HTMLElement): void {
           </div>
         `
         : `
-          <div class="geom-inline">
-            <span class="g-lbl">${tr('lbl_depth')}:</span>
-            <input class="num-xs" type="number" step="1" min="1" data-lfield="depth" value="${layer.depth}" />
-            <span class="g-lbl">${tr('lbl_diam')}:</span>
-            <input class="num-xs" type="number" step="1" min="1" data-lfield="diameter" value="${layer.diameter}" />
-            <span class="g-lbl">${tr('lbl_thick')}:</span>
-            <input class="num-xs" type="number" step="1" min="1" data-lfield="thickness" value="${layer.thickness}" />
-            <span class="g-lbl">${tr('lbl_n')}:</span>
-            <input class="num-xs" type="number" step="0.05" min="0.4" max="2.5" data-lfield="shape" value="${layer.shape}" />
+          <div class="geom-stack">
+            <div class="geom-inline">
+              <span class="g-lbl">${tr('lbl_tail')}:</span>
+              <input class="num-xs" type="number" step="1" min="0" data-lfield="tail.length" value="${layer.tail.length}" title="Charge Tail Length (mm)" />
+              <input class="num-xs" type="number" step="0.02" min="0.6" max="1" data-lfield="tail.shape" value="${layer.tail.shape}" title="Charge Tail k (0.6-1.0)" />
+              <span class="g-lbl">${tr('lbl_body')}:</span>
+              <input class="num-xs" type="number" step="1" min="1" data-lfield="body.length" value="${layer.body.length}" title="Charge Body Length (mm)" />
+              <input class="num-xs" type="number" step="1" min="4" data-lfield="body.diameter" value="${layer.body.diameter}" title="Charge/Liner Ø (mm)" />
+            </div>
+            <div class="geom-inline">
+              <span class="g-lbl">${tr('lbl_liner')}:</span>
+              <select data-lfield="linerMaterial">${renderMaterialOptions(layer.linerMaterial)}</select>
+              <span class="g-lbl">${tr('lbl_depth')}:</span>
+              <input class="num-xs" type="number" step="1" min="1" max="${layer.body.length}" data-lfield="linerDepth" value="${layer.linerDepth}" title="Liner Depth (1..Body L)" />
+              <span class="g-lbl">${tr('lbl_thick')}:</span>
+              <input class="num-xs" type="number" step="1" min="1" max="${maxThick}" data-lfield="linerThickness" value="${layer.linerThickness}" title="Liner Thickness (1..${maxThick} mm)" />
+              <span class="g-lbl">${tr('lbl_n')}:</span>
+              <input class="num-xs" type="number" step="0.05" min="0.4" max="2.5" data-lfield="linerShape" value="${layer.linerShape}" title="Superellipse n (0.4-2.5)" />
+            </div>
           </div>
         `;
 
@@ -362,9 +391,9 @@ export function mountApp(root: HTMLElement): void {
       <tr data-layer="${idx}">
         <td><input type="checkbox" data-lfield="enabled" ${layer.enabled ? 'checked' : ''} /></td>
         <td><input type="text" style="width: 82px" data-lfield="name" value="${escapeHtml(layer.name)}" /></td>
-        <td><span class="kind-badge ${layer.kind}">${tr(layer.kind === 'liner' ? 'kind_liner' : 'kind_solid')}</span></td>
+        <td><span class="kind-badge ${layer.kind}">${tr(isSC ? 'kind_liner' : 'kind_solid')}</span></td>
         <td style="text-align:center"><input type="checkbox" data-lfield="discarding" ${layer.discarding ? 'checked' : ''} /></td>
-        <td><select data-lfield="material">${renderMaterialOptions(layer.material)}</select></td>
+        <td><select data-lfield="${isSC ? 'chargeMaterial' : 'material'}">${renderMaterialOptions(primaryMat)}</select></td>
         <td><input class="num-xs" type="number" step="1" data-lfield="start" value="${layer.start}" /></td>
         <td>${geomCells}</td>
         <td>
@@ -804,18 +833,22 @@ export function mountApp(root: HTMLElement): void {
 
     root.querySelector('#btn-add-liner')?.addEventListener('click', () => {
       if (design.layers.length >= MAX_WARHEAD_LAYERS) return;
-      design.layers.push({
-        kind: 'liner',
-        name: 'Liner',
+      const layer: ShapedChargeLayer = {
+        kind: 'shaped_charge',
+        name: 'HEAT Charge',
         enabled: true,
         discarding: false,
-        start: 50,
-        depth: 70,
-        diameter: 65,
-        thickness: 2,
-        shape: 1.0,
-        material: 'Copper',
-      });
+        start: 20,
+        tail: { length: 0, shape: 1.0 },
+        body: { length: 100, diameter: 65 },
+        chargeMaterial: 'Picric_Acid',
+        linerDepth: 70,
+        linerThickness: 2,
+        linerShape: 1.0,
+        linerMaterial: 'Copper',
+      };
+      enforceShapedChargeConstraints(layer);
+      design.layers.push(layer);
       renderFull();
     });
 
@@ -935,24 +968,60 @@ export function mountApp(root: HTMLElement): void {
       layer.discarding = (target as HTMLInputElement).checked;
     } else if (field === 'name') {
       layer.name = target.value;
-    } else if (field === 'material') {
-      layer.material = target.value;
     } else if (field === 'start') {
       layer.start = toSignedIntMm(Number(target.value));
     } else if (layer.kind === 'solid') {
-      const [seg, prop] = field.split('.') as ['tail' | 'body' | 'head', string];
-      const val = Number(target.value);
-      if (prop === 'shape') {
-        (layer[seg] as unknown as Record<string, number>)[prop] = val;
+      if (field === 'material') {
+        layer.material = target.value;
       } else {
-        (layer[seg] as unknown as Record<string, number>)[prop] = toIntMm(val, 0);
+        const [seg, prop] = field.split('.') as ['tail' | 'body' | 'head', string];
+        const val = Number(target.value);
+        if (prop === 'shape') {
+          (layer[seg] as unknown as Record<string, number>)[prop] = val;
+        } else {
+          (layer[seg] as unknown as Record<string, number>)[prop] = toIntMm(val, 0);
+        }
       }
     } else {
-      const val = Number(target.value);
-      if (field === 'shape') layer.shape = val;
-      else if (field === 'depth') layer.depth = toIntMm(val, 1);
-      else if (field === 'diameter') layer.diameter = toIntMm(val, 1);
-      else if (field === 'thickness') layer.thickness = toIntMm(val, 1);
+      // ShapedChargeLayer with strict auto-clamping
+      if (field === 'chargeMaterial') {
+        layer.chargeMaterial = target.value;
+      } else if (field === 'linerMaterial') {
+        layer.linerMaterial = target.value;
+      } else if (field === 'tail.length') {
+        layer.tail.length = toIntMm(Number(target.value), 0);
+      } else if (field === 'tail.shape') {
+        layer.tail.shape = Number(target.value);
+      } else if (field === 'body.length') {
+        layer.body.length = toIntMm(Number(target.value), 1);
+      } else if (field === 'body.diameter') {
+        layer.body.diameter = toIntMm(Number(target.value), 4);
+      } else if (field === 'linerDepth') {
+        layer.linerDepth = toIntMm(Number(target.value), 1);
+      } else if (field === 'linerThickness') {
+        layer.linerThickness = toIntMm(Number(target.value), 1);
+      } else if (field === 'linerShape') {
+        layer.linerShape = Number(target.value);
+      }
+
+      enforceShapedChargeConstraints(layer);
+
+      // Sync strictly clamped values & max attributes in DOM without losing focus
+      const depthInput = trEl.querySelector<HTMLInputElement>('input[data-lfield="linerDepth"]');
+      if (depthInput) {
+        depthInput.max = String(layer.body.length);
+        if (depthInput !== target || Number(depthInput.value) !== layer.linerDepth) {
+          depthInput.value = String(layer.linerDepth);
+        }
+      }
+      const maxThick = Math.max(1, Math.min(20, Math.floor(layer.body.diameter / 4)));
+      const thickInput = trEl.querySelector<HTMLInputElement>('input[data-lfield="linerThickness"]');
+      if (thickInput) {
+        thickInput.max = String(maxThick);
+        if (thickInput !== target || Number(thickInput.value) !== layer.linerThickness) {
+          thickInput.value = String(layer.linerThickness);
+        }
+      }
     }
     refreshPreviewOnly();
   }

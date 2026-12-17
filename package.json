@@ -1,6 +1,6 @@
 {
-  "name": "sprocket-ballistics-prototype",
-  "version": "0.1.0",
+  "name": "gunwright-ammo-designer",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "scripts": {

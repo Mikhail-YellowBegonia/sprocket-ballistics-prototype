@@ -1,7 +1,7 @@
 export type Locale = 'en' | 'zh';
 
 const EN = {
-  app_title: 'Gunwright — Ammunition Designer (v2)',
+  app_title: 'Gunwright — Parametric Ammunition Designer',
   library_label: 'Round:',
   btn_dup_round: 'Duplicate',
   btn_del_round: 'Delete',
@@ -9,7 +9,7 @@ const EN = {
   preset_pick: '— Select Preset —',
   preset_pg9v: '73mm PG-9V HEAT-FS',
   preset_tow: '152mm BGM-71 TOW (Pure Rocket)',
-  preset_apcr: '75mm APCR (Draft Example)',
+  preset_apcr: '75mm APCR',
   preset_75_he: '75mm HE (Belt Mate)',
   preset_aphe: '85mm APHEBC',
   preset_sep_he: '152mm Separate-Loading HE',
@@ -42,7 +42,7 @@ const EN = {
 
   sec_warhead: 'Warhead Layers (z = 0 at Base, Later Overrides Earlier, Max 10, Int mm)',
   btn_add_solid: '+ Solid Layer',
-  btn_add_liner: '+ Liner (HEAT)',
+  btn_add_liner: '+ Shaped Charge (HEAT)',
   col_enabled: 'On',
   col_layer_name: 'Layer',
   col_kind: 'Kind',
@@ -52,10 +52,11 @@ const EN = {
   col_geom: 'Geometry (Int mm; Shape decimal)',
   col_actions: 'Act',
   kind_solid: 'Solid',
-  kind_liner: 'Liner',
+  kind_liner: 'HEAT',
   lbl_tail: 'Tail',
   lbl_body: 'Body',
   lbl_head: 'Head',
+  lbl_liner: 'Liner',
   lbl_depth: 'Depth',
   lbl_diam: 'Ø',
   lbl_thick: 'Thick',
@@ -138,7 +139,7 @@ const EN = {
 export type I18nKey = keyof typeof EN;
 
 const ZH: Record<I18nKey, string> = {
-  app_title: 'Gunwright — 弹药设计器 (v2)',
+  app_title: 'Gunwright — 参数化弹药设计器',
   library_label: '当前弹药:',
   btn_dup_round: '复制弹药',
   btn_del_round: '删除',
@@ -146,7 +147,7 @@ const ZH: Record<I18nKey, string> = {
   preset_pick: '— 选择预设 —',
   preset_pg9v: '73mm PG-9V 破甲弹 (HEAT-FS)',
   preset_tow: '152mm BGM-71 陶式 (纯双段火箭)',
-  preset_apcr: '75mm APCR (征集稿示例)',
+  preset_apcr: '75mm APCR',
   preset_75_he: '75mm HE (弹链配套)',
   preset_aphe: '85mm APHEBC',
   preset_sep_he: '152mm 分装高爆弹',
@@ -179,7 +180,7 @@ const ZH: Record<I18nKey, string> = {
 
   sec_warhead: '效应部层级（z = 0 为弹底，后者覆盖前者，上限 10 层，整数 mm）',
   btn_add_solid: '+ 实体层',
-  btn_add_liner: '+ 药罩层 (HEAT)',
+  btn_add_liner: '+ 聚能装药层 (HEAT)',
   col_enabled: '启',
   col_layer_name: '层名',
   col_kind: '类型',
@@ -189,10 +190,11 @@ const ZH: Record<I18nKey, string> = {
   col_geom: '几何参数（尺寸整数 mm；形状系数小数）',
   col_actions: '操作',
   kind_solid: '实体',
-  kind_liner: '药罩',
+  kind_liner: '聚能',
   lbl_tail: '尾',
   lbl_body: '体',
   lbl_head: '头',
+  lbl_liner: '药罩',
   lbl_depth: '锥深',
   lbl_diam: '底径',
   lbl_thick: '壁厚',

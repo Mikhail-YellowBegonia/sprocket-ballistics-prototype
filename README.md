@@ -1,19 +1,20 @@
-# Sprocket 弹药与内弹道机制原型
+# Gunwright — Parametric Ammunition Designer
 
-用于展示 Sprocket 弹药设计与内弹道学机制设想的交互式原型。开发阶段采用模块化 TypeScript，最终构建为可独立分发的单页 HTML（`dist/index.html`）。
+An open-source interactive algorithm showcase for game-oriented parametric ammunition design and 2D axial cross-section modeling. Built with modular TypeScript and Vite, bundled into a standalone static page.
 
-## 目录结构
+## Features
 
-- `index.html` — 页面入口模板
-- `src/main.ts` — 应用入口
-- `src/model/` — 物理模型、内弹道算法与数据类型
-- `src/ui/` — 交互界面与可视化组件（按需添加）
-- `src/style.css` — 基础样式
+- **Dynamic Multi-Layer Warhead Modeling**: Up to 10 rotationally symmetric layers (`z = 0` at warhead base), with back-to-front override and outer-envelope contour extraction.
+- **Atomic Shaped Charge (`HEAT`) Layer**: Couples explosive charge (`Tail + Body`) and superellipse metallic liner (`Depth`, `Thickness`, `Shape n`) into a single constraint-enforced layer, plus a `Void` cavity material for standoff cones and hollow spaces.
+- **Multi-Stage Propulsion**: Supports fixed cased propellant (with adaptive bottleneck shoulder/neck geometry), separate-loading bag charges, rocket-assisted projectiles, and pure multi-stage rockets.
+- **Ammo Library & Belt Editor**: Manage multiple rounds and compose 3–6 slot repeating ammo belts with strict integer-mm dimensional compatibility checks.
+- **Clipboard JSON Import/Export** & **EN / 中文 UI**.
 
-## 常用命令
+## Development
 
 ```bash
-npm run dev        # 启动本地开发服务器
-npm run typecheck  # TypeScript 类型检查
-npm run build      # 构建为单页 dist/index.html
+npm install
+npm run dev        # Local dev server
+npm run typecheck  # TypeScript check
+npm run build      # Build standalone dist/index.html
 ```

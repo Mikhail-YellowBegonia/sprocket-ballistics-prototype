@@ -208,6 +208,12 @@ table.data-table select {
   max-width: 118px;
 }
 
+.geom-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .geom-inline {
   display: inline-flex;
   flex-wrap: nowrap;
@@ -229,7 +235,7 @@ table.data-table select {
   background: #e6e3dc;
 }
 
-.kind-badge.liner {
+.kind-badge.shaped_charge {
   background: #f2dfd0;
   border-color: #a8643a;
 }
