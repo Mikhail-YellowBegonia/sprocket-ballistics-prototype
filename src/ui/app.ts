@@ -20,13 +20,22 @@ import type {
   SolidWarheadLayer,
   WarheadLayer,
 } from '../model/types';
-import { renderAmmoCanvas, renderBeltCanvas } from './canvas';
+import { AmmoPickBuffer, renderAmmoCanvas, renderBeltCanvas } from './canvas';
+import {
+  createSelectionLabState,
+  renderSelectionLab,
+  type SelectionLabState,
+} from './selectionLab';
+import { emptySelection } from '../model/selection';
 
 const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots', 'void'];
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
 
+type AppMode = 'form' | 'lab';
+
 interface AppState {
   locale: Locale;
+  mode: AppMode;
   library: AmmoDesign[];
   activeRoundId: string;
   belt: AmmoBelt;
@@ -35,6 +44,7 @@ interface AppState {
   showGrid: boolean;
   showDimensions: boolean;
   statusMessage: string;
+  lab: SelectionLabState;
 }
 
 let uidCounter = 100;
@@ -201,8 +211,12 @@ function normalizeImportedDesign(
 export function mountApp(root: HTMLElement): void {
   const initialLibrary = AMMO_PRESETS.map((p) => cloneDesign(p.design));
 
+  const pickBuffer = new AmmoPickBuffer();
+  let labHandle: { refreshCanvasAndStatus: () => void } | null = null;
+
   const state: AppState = {
     locale: 'en',
+    mode: 'form',
     library: initialLibrary,
     activeRoundId: initialLibrary[0].id, // 73mm PG-9V HEAT-FS
     belt: {
@@ -214,6 +228,7 @@ export function mountApp(root: HTMLElement): void {
     showGrid: true,
     showDimensions: true,
     statusMessage: '',
+    lab: createSelectionLabState(),
   };
 
   function getActiveDesign(): AmmoDesign {
@@ -410,6 +425,10 @@ export function mountApp(root: HTMLElement): void {
     root.innerHTML = `
       <div class="win-bar">
         <span>${tr('app_title')}</span>
+        <div class="mode-tabs">
+          <button id="btn-mode-form" class="mode-tab ${state.mode === 'form' ? 'active' : ''}">${tr('mode_form')}</button>
+          <button id="btn-mode-lab" class="mode-tab ${state.mode === 'lab' ? 'active' : ''}">${tr('mode_lab')}</button>
+        </div>
         <span class="spacer"></span>
         <button id="btn-lang" class="small-btn">${tr('btn_lang')}</button>
       </div>
@@ -442,7 +461,10 @@ export function mountApp(root: HTMLElement): void {
         <span id="status-msg" class="status-msg">${escapeHtml(state.statusMessage)}</span>
       </div>
 
-      <div class="workspace">
+      ${
+        state.mode === 'lab'
+          ? `<div id="lab-root"></div>`
+          : `<div class="workspace">
         <div class="col-left">
           <fieldset>
             <legend>${tr('sec_general')}</legend>
@@ -653,7 +675,8 @@ export function mountApp(root: HTMLElement): void {
             <div id="belt-diag"></div>
           </fieldset>
         </div>
-      </div>
+      </div>`
+      }
 
       <dialog id="json-dialog" class="json-dialog">
         <div style="font-weight: bold; margin-bottom: 6px;">${tr('import_title')}</div>
@@ -666,11 +689,59 @@ export function mountApp(root: HTMLElement): void {
     `;
 
     bindEvents();
-    refreshPreviewOnly();
+    if (state.mode === 'lab') {
+      const labRoot = root.querySelector<HTMLElement>('#lab-root');
+      if (labRoot) {
+        labHandle = renderSelectionLab(labRoot, {
+          locale: state.locale,
+          design: getActiveDesign(),
+          materials: state.materials,
+          zoom: state.zoom,
+          showGrid: state.showGrid,
+          showDimensions: state.showDimensions,
+          lab: state.lab,
+          pickBuffer,
+          onZoomChange: (z) => {
+            state.zoom = z;
+          },
+          onGridChange: (g) => {
+            state.showGrid = g;
+          },
+          onDimsChange: (dm) => {
+            state.showDimensions = dm;
+          },
+          onDesignNameChange: (name) => {
+            const cur = getActiveDesign();
+            cur.name = name;
+            root
+              .querySelectorAll<HTMLOptionElement>(`option[value="${CSS.escape(cur.id)}"]`)
+              .forEach((opt) => {
+                opt.textContent = cur.name;
+              });
+          },
+          onRequestFullRender: () => renderFull(),
+        });
+      }
+    } else {
+      labHandle = null;
+      refreshPreviewOnly();
+    }
   }
 
   function bindEvents(): void {
     const design = getActiveDesign();
+
+    root.querySelector('#btn-mode-form')?.addEventListener('click', () => {
+      if (state.mode === 'form') return;
+      state.mode = 'form';
+      renderFull();
+    });
+
+    root.querySelector('#btn-mode-lab')?.addEventListener('click', () => {
+      if (state.mode === 'lab') return;
+      state.mode = 'lab';
+      renderFull();
+    });
 
     root.querySelector('#btn-lang')?.addEventListener('click', () => {
       state.locale = state.locale === 'en' ? 'zh' : 'en';
@@ -682,6 +753,10 @@ export function mountApp(root: HTMLElement): void {
     root.querySelector<HTMLSelectElement>('#round-select')?.addEventListener('change', (e) => {
       state.activeRoundId = (e.target as HTMLSelectElement).value;
       state.zoom = 1;
+      state.lab.selection = emptySelection();
+      state.lab.hover = null;
+      state.lab.panX = 0;
+      state.lab.panY = 0;
       state.statusMessage = '';
       renderFull();
     });
@@ -1128,7 +1203,13 @@ export function mountApp(root: HTMLElement): void {
     refreshPreviewOnly();
   }
 
-  window.addEventListener('resize', () => refreshPreviewOnly());
+  window.addEventListener('resize', () => {
+    if (state.mode === 'lab') {
+      labHandle?.refreshCanvasAndStatus();
+    } else {
+      refreshPreviewOnly();
+    }
+  });
 
   renderFull();
 }

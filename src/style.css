@@ -342,3 +342,262 @@ dialog.json-dialog textarea {
   gap: 6px;
   margin-top: 6px;
 }
+
+/* --- Mode Tabs --- */
+.mode-tabs {
+  display: inline-flex;
+  gap: 2px;
+  margin-left: 10px;
+}
+
+.mode-tab {
+  font-size: 11px;
+  padding: 2px 8px;
+  background: #b8b4ac;
+  color: #111111;
+  font-weight: normal;
+}
+
+.mode-tab.active {
+  background: #f0eee9;
+  font-weight: bold;
+  border-bottom-color: #f0eee9;
+}
+
+/* --- Selection Lab (Anchored CAD Shell) --- */
+.cad-shell {
+  display: flex;
+  height: calc(100vh - 64px);
+  min-height: 480px;
+  background: #d4d0c8;
+  overflow: hidden;
+}
+
+.cad-sidebar {
+  display: flex;
+  flex-direction: column;
+  background: #d4d0c8;
+  border-right: 1px solid #808080;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.cad-left {
+  width: 240px;
+}
+
+.cad-right {
+  width: 300px;
+  border-right: none;
+  border-left: 1px solid #808080;
+}
+
+.cad-sidebar.collapsed {
+  width: 28px;
+}
+
+.cad-pane-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 5px;
+  background: #c0bcb4;
+  border-bottom: 1px solid #808080;
+  font-weight: bold;
+  font-size: 11px;
+}
+
+.cad-pane-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.cad-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cad-viewport-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: #d4d0c8;
+  border-bottom: 1px solid #808080;
+  font-size: 11px;
+}
+
+.lab-hint {
+  margin-left: auto;
+  color: #444444;
+  font-size: 11px;
+}
+
+.cad-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  background: #eef4f5;
+  position: relative;
+}
+
+#lab-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.cad-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 3px 8px;
+  background: #d4d0c8;
+  border-top: 1px solid #808080;
+  font-size: 11px;
+}
+
+.status-cell.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  min-width: 150px;
+}
+
+/* --- Outliner --- */
+.outliner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  font-size: 11px;
+}
+
+.outliner-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: #ffffff;
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+  padding: 2px;
+}
+
+.outliner-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+}
+
+.outliner-item:hover {
+  background: #e6eff8;
+}
+
+.outliner-item.selected {
+  background: #0a246a;
+  color: #ffffff;
+}
+
+.outliner-item.selected .kind-badge {
+  color: #111111;
+}
+
+.outliner-item.dimmed .outliner-name {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+
+.outliner-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.outliner-acts {
+  display: inline-flex;
+  gap: 1px;
+}
+
+/* --- Inspector --- */
+.insp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #808080;
+}
+
+.insp-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.insp-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.insp-row label {
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.insp-row input[type='text'],
+.insp-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.insp-row input[type='range'] {
+  flex: 1;
+  min-width: 60px;
+}
+
+.insp-hr {
+  border: none;
+  border-top: 1px solid #a0a0a0;
+  margin: 2px 0;
+}
+
+.btn-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.sel-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-bottom: 6px;
+}
+
+.sel-chip {
+  font-size: 10px;
+  padding: 1px 5px;
+  background: #e6e3dc;
+  border: 1px solid #808080;
+}
+
+.lab-muted {
+  font-size: 11px;
+  color: #444444;
+  background: #e6e3dc;
+  border: 1px solid #b5b0a8;
+  padding: 4px 6px;
+  margin-bottom: 6px;
+}

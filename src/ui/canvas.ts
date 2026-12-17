@@ -1,25 +1,238 @@
 import type {
   ComputedGeometry,
+  ComputedPropulsionStage,
   ComputedShapedChargeLayer,
+  ComputedWarheadLayer,
   ProfilePoint,
 } from '../model/geometry';
 import { VOID_MATERIAL_ID } from '../model/materials';
+import type { SelectionTarget } from '../model/selection';
 import type { AmmoDesign, HatchPattern, Material } from '../model/types';
 
 export interface RenderOptions {
   zoom: number;
+  panX?: number;
+  panY?: number;
   showGrid: boolean;
   showDimensions: boolean;
   traitLabels: string[];
   datumLabel: string;
   tipLabel: string;
   breechLabel: string;
+  selection?: SelectionTarget[];
+  hover?: SelectionTarget | null;
+  showHitboxDebug?: boolean;
+  hitboxInflatePx?: number;
+  pickBuffer?: AmmoPickBuffer;
+}
+
+export interface CanvasViewportMetrics {
+  cssW: number;
+  cssH: number;
+  scale: number;
+  zMax: number;
+  startX: number;
+  centerY: number;
+  screenToWorld: (cssX: number, cssY: number) => { z: number; r: number };
 }
 
 const CANVAS_BG = '#eef4f5';
 const GRID_MINOR = '#dce6e8';
 const GRID_MAJOR = '#c0cfd4';
 const OUTLINE_COLOR = '#111111';
+
+/** High-contrast, well-separated RGB palette for both Pick-Buffer IDs and Hitbox Debug overlay */
+const PICK_PALETTE: [number, number, number][] = [
+  [230, 57, 70],
+  [29, 155, 240],
+  [46, 204, 113],
+  [243, 156, 18],
+  [155, 89, 182],
+  [26, 188, 156],
+  [231, 76, 140],
+  [52, 73, 210],
+  [180, 210, 40],
+  [211, 84, 0],
+  [0, 180, 216],
+  [120, 60, 220],
+  [60, 140, 60],
+  [200, 120, 180],
+  [90, 160, 200],
+  [190, 60, 120],
+  [100, 200, 160],
+  [220, 160, 60],
+  [70, 110, 170],
+  [170, 90, 90],
+];
+
+interface PickEntry {
+  rgb: [number, number, number];
+  css: string;
+  target: SelectionTarget;
+}
+
+export class AmmoPickBuffer {
+  readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D | null;
+  private entries: PickEntry[] = [];
+
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+  }
+
+  rebuild(
+    cssW: number,
+    cssH: number,
+    geom: ComputedGeometry,
+    toX: (z: number) => number,
+    toY: (r: number) => number,
+    inflatePx: number,
+  ): void {
+    const w = Math.max(1, Math.round(cssW));
+    const h = Math.max(1, Math.round(cssH));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    const ctx = this.ctx;
+    if (!ctx) return;
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, w, h);
+    this.entries = [];
+
+    let colorIdx = 0;
+    const alloc = (target: SelectionTarget): string => {
+      const rgb = PICK_PALETTE[colorIdx % PICK_PALETTE.length];
+      colorIdx += 1;
+      const css = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+      this.entries.push({ rgb, css, target });
+      return css;
+    };
+
+    const strokeW = Math.max(0, inflatePx * 2);
+
+    // 1. Propulsion stages first (matches visual painter order)
+    for (const ps of geom.propulsionStages) {
+      if (ps.radius <= 0 || ps.zFront <= ps.zRear) continue;
+      const color = alloc({ kind: 'stage', index: ps.index });
+      drawStageHitPath(ctx, ps, toX, toY);
+      ctx.fillStyle = color;
+      ctx.fill();
+      if (strokeW > 0) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = strokeW;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+    }
+
+    // 2. Warhead layers in back-to-front override order
+    for (const wl of geom.warheadLayers) {
+      const color = alloc({ kind: 'layer', index: wl.layerIndex });
+      drawWarheadLayerHitPath(ctx, wl, toX, toY);
+      ctx.fillStyle = color;
+      ctx.fill();
+      if (strokeW > 0) {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = strokeW;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+      }
+    }
+  }
+
+  pick(cssX: number, cssY: number): SelectionTarget | null {
+    const ctx = this.ctx;
+    if (!ctx || this.entries.length === 0) return null;
+    const x = Math.round(cssX);
+    const y = Math.round(cssY);
+    if (x < 0 || y < 0 || x >= this.canvas.width || y >= this.canvas.height) return null;
+
+    const data = ctx.getImageData(x, y, 1, 1).data;
+    if (data[3] < 128) return null;
+
+    const r = data[0];
+    const g = data[1];
+    const b = data[2];
+
+    let best: PickEntry | null = null;
+    let bestDistSq = 40 * 40;
+    for (const e of this.entries) {
+      const dr = r - e.rgb[0];
+      const dg = g - e.rgb[1];
+      const db = b - e.rgb[2];
+      const dSq = dr * dr + dg * dg + db * db;
+      if (dSq === 0) return e.target;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        best = e;
+      }
+    }
+    return best ? best.target : null;
+  }
+}
+
+function buildSymmetricPath(
+  ctx: CanvasRenderingContext2D,
+  points: ProfilePoint[],
+  toX: (z: number) => number,
+  toY: (r: number) => number,
+): boolean {
+  if (points.length < 2) return false;
+  ctx.beginPath();
+  ctx.moveTo(toX(points[0].z), toY(points[0].r));
+  for (let i = 1; i < points.length; i++) {
+    ctx.lineTo(toX(points[i].z), toY(points[i].r));
+  }
+  for (let i = points.length - 1; i >= 0; i--) {
+    ctx.lineTo(toX(points[i].z), toY(-points[i].r));
+  }
+  ctx.closePath();
+  return true;
+}
+
+function drawStageHitPath(
+  ctx: CanvasRenderingContext2D,
+  ps: ComputedPropulsionStage,
+  toX: (z: number) => number,
+  toY: (r: number) => number,
+): void {
+  if (ps.renderMode === 'cased' && ps.casedProfile) {
+    buildSymmetricPath(ctx, ps.casedProfile, toX, toY);
+    return;
+  }
+  const x1 = toX(ps.zFront);
+  const x2 = toX(ps.zRear);
+  const y1 = toY(ps.radius);
+  const y2 = toY(-ps.radius);
+  const rectW = Math.max(1, x2 - x1);
+  const rectH = Math.max(1, y2 - y1);
+
+  if (ps.renderMode === 'bag_charge') {
+    const gap = Math.min(2, rectW * 0.08);
+    const rw = Math.max(1, rectW - gap);
+    const cornerR = Math.min(10, rw * 0.22, rectH * 0.22);
+    drawRoundedRect(ctx, x1 + gap / 2, y1, rw, rectH, cornerR);
+  } else {
+    ctx.beginPath();
+    ctx.rect(x1, y1, rectW, rectH);
+  }
+}
+
+function drawWarheadLayerHitPath(
+  ctx: CanvasRenderingContext2D,
+  wl: ComputedWarheadLayer,
+  toX: (z: number) => number,
+  toY: (r: number) => number,
+): void {
+  if (wl.kind === 'solid') {
+    buildSymmetricPath(ctx, wl.profile, toX, toY);
+  } else {
+    buildSymmetricPath(ctx, wl.chargeProfile, toX, toY);
+  }
+}
 
 function createFillStyle(
   ctx: CanvasRenderingContext2D,
@@ -93,19 +306,9 @@ function drawSymmetricProfile(
   strokeStyle: string | null = OUTLINE_COLOR,
   dashed = false,
 ): void {
-  if (points.length < 2) return;
+  if (!buildSymmetricPath(ctx, points, toX, toY)) return;
 
   ctx.save();
-  ctx.beginPath();
-  ctx.moveTo(toX(points[0].z), toY(points[0].r));
-  for (let i = 1; i < points.length; i++) {
-    ctx.lineTo(toX(points[i].z), toY(points[i].r));
-  }
-  for (let i = points.length - 1; i >= 0; i--) {
-    ctx.lineTo(toX(points[i].z), toY(-points[i].r));
-  }
-  ctx.closePath();
-
   ctx.fillStyle = fillStyle;
   ctx.fill();
 
@@ -128,15 +331,12 @@ function drawShapedChargeLayer(
   voidFill: string | CanvasPattern,
   dashed = false,
 ): void {
-  // 1. Draw explosive charge body (Tail + Body, flat front at zMouth)
   drawSymmetricProfile(ctx, sc.chargeProfile, toX, toY, chargeFill, OUTLINE_COLOR, dashed);
 
-  // 2. Clear interior hollow cone of liner to Void
   if (sc.linerVoidProfile.length >= 2) {
     drawSymmetricProfile(ctx, sc.linerVoidProfile, toX, toY, voidFill, null, false);
   }
 
-  // 3. Draw liner wall as a single closed symmetric polygon
   const { linerOuterCurve, linerInnerCurve } = sc;
   if (linerOuterCurve.length < 2) return;
 
@@ -233,7 +433,6 @@ function drawRoundAt(
 
   const voidFill = createFillStyle(ctx, CANVAS_BG, 'void');
 
-  // 1. Propulsion Stages
   for (const ps of geom.propulsionStages) {
     if (ps.radius <= 0 || ps.zFront <= ps.zRear) continue;
     const mat = getMat(ps.stage.material);
@@ -272,7 +471,6 @@ function drawRoundAt(
       ctx.lineWidth = 1;
       ctx.strokeRect(x1, y1, rectW, rectH);
 
-      // Central hollow grain bore
       const boreR = ps.radius * 0.28;
       const by1 = toY(boreR);
       const by2 = toY(-boreR);
@@ -294,7 +492,6 @@ function drawRoundAt(
     }
   }
 
-  // 2. Warhead Layers in array order (later overrides earlier)
   for (const wl of geom.warheadLayers) {
     if (wl.kind === 'solid') {
       const mat = getMat(wl.layer.material);
@@ -327,7 +524,6 @@ function drawRoundAt(
     }
   }
 
-  // 3. Outer warhead contour
   const contour = geom.outerContour;
   if (contour.length >= 2) {
     ctx.save();
@@ -350,16 +546,56 @@ function drawRoundAt(
   }
 }
 
+function drawHighlightTarget(
+  ctx: CanvasRenderingContext2D,
+  geom: ComputedGeometry,
+  target: SelectionTarget,
+  toX: (z: number) => number,
+  toY: (r: number) => number,
+  style: 'hover' | 'selected',
+): void {
+  ctx.save();
+  if (target.kind === 'layer') {
+    const wl = geom.warheadLayers.find((w) => w.layerIndex === target.index);
+    if (!wl) {
+      ctx.restore();
+      return;
+    }
+    drawWarheadLayerHitPath(ctx, wl, toX, toY);
+  } else {
+    const ps = geom.propulsionStages.find((s) => s.index === target.index);
+    if (!ps) {
+      ctx.restore();
+      return;
+    }
+    drawStageHitPath(ctx, ps, toX, toY);
+  }
+
+  if (style === 'hover') {
+    ctx.fillStyle = 'rgba(0, 120, 215, 0.14)';
+    ctx.fill();
+    ctx.strokeStyle = '#0078d7';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = 'rgba(255, 102, 0, 0.18)';
+    ctx.fill();
+    ctx.strokeStyle = '#ff5500';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 export function renderAmmoCanvas(
   canvas: HTMLCanvasElement,
   _design: AmmoDesign,
   geom: ComputedGeometry,
   materialMap: Map<string, Material>,
   opts: RenderOptions,
-): void {
+): CanvasViewportMetrics {
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 720;
   const cssH = canvas.clientHeight || 320;
@@ -367,10 +603,6 @@ export function renderAmmoCanvas(
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
   }
-
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = CANVAS_BG;
-  ctx.fillRect(0, 0, cssW, cssH);
 
   const { zMin, zMax, rMax } = geom.bounds;
   const spanZ = Math.max(10, zMax - zMin);
@@ -384,14 +616,33 @@ export function renderAmmoCanvas(
   const availH = Math.max(60, cssH - padTop - padBottom);
 
   const fitScale = Math.min(availW / spanZ, availH / spanR);
-  const scale = fitScale * Math.max(0.25, Math.min(4, opts.zoom));
+  const scale = fitScale * Math.max(0.25, Math.min(6, opts.zoom));
 
   const drawW = spanZ * scale;
-  const startX = padLeft + (availW - drawW) / 2;
-  const centerY = padTop + availH / 2;
+  const startX = padLeft + (availW - drawW) / 2 + (opts.panX ?? 0);
+  const centerY = padTop + availH / 2 + (opts.panY ?? 0);
 
   const toX = (z: number) => startX + (zMax - z) * scale;
   const toY = (r: number) => centerY - r * scale;
+
+  const metrics: CanvasViewportMetrics = {
+    cssW,
+    cssH,
+    scale,
+    zMax,
+    startX,
+    centerY,
+    screenToWorld: (cssX: number, cssY: number) => ({
+      z: zMax - (cssX - startX) / scale,
+      r: (centerY - cssY) / scale,
+    }),
+  };
+
+  if (!ctx) return metrics;
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = CANVAS_BG;
+  ctx.fillRect(0, 0, cssW, cssH);
 
   // Grid
   if (opts.showGrid) {
@@ -399,8 +650,8 @@ export function renderAmmoCanvas(
     const minorStep = step / 2;
 
     ctx.lineWidth = 1;
-    const zStart = Math.floor((zMin - 200) / minorStep) * minorStep;
-    const zEnd = Math.ceil((zMax + 200) / minorStep) * minorStep;
+    const zStart = Math.floor((zMin - 400) / minorStep) * minorStep;
+    const zEnd = Math.ceil((zMax + 400) / minorStep) * minorStep;
     for (let z = zStart; z <= zEnd; z += minorStep) {
       const x = Math.round(toX(z)) + 0.5;
       if (x < 0 || x > cssW) continue;
@@ -411,7 +662,7 @@ export function renderAmmoCanvas(
       ctx.stroke();
     }
 
-    const rLimit = Math.ceil(cssH / 2 / scale / minorStep) * minorStep;
+    const rLimit = Math.ceil((cssH / scale) / minorStep) * minorStep;
     for (let r = -rLimit; r <= rLimit; r += minorStep) {
       const y = Math.round(toY(r)) + 0.5;
       if (y < 0 || y > cssH) continue;
@@ -436,6 +687,30 @@ export function renderAmmoCanvas(
 
   const usedMaterials = new Map<string, Material>();
   drawRoundAt(ctx, geom, materialMap, toX, toY, usedMaterials);
+
+  // Rebuild pick buffer if provided
+  if (opts.pickBuffer) {
+    opts.pickBuffer.rebuild(cssW, cssH, geom, toX, toY, opts.hitboxInflatePx ?? 4);
+    if (opts.showHitboxDebug) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(opts.pickBuffer.canvas, 0, 0, cssW, cssH);
+      ctx.restore();
+    }
+  }
+
+  // Hover & Selection Highlight VFX
+  const selectedList = opts.selection ?? [];
+  if (
+    opts.hover &&
+    !selectedList.some((s) => s.kind === opts.hover!.kind && s.index === opts.hover!.index)
+  ) {
+    drawHighlightTarget(ctx, geom, opts.hover, toX, toY, 'hover');
+  }
+  for (const sel of selectedList) {
+    drawHighlightTarget(ctx, geom, sel, toX, toY, 'selected');
+  }
 
   // Datum line z = 0
   const datumX = Math.round(toX(0)) + 0.5;
@@ -539,6 +814,8 @@ export function renderAmmoCanvas(
       tx += w + 4;
     }
   }
+
+  return metrics;
 }
 
 export function renderBeltCanvas(
@@ -551,7 +828,7 @@ export function renderBeltCanvas(
 
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 460;
-  const cssH = canvas.clientHeight || 190;
+  const cssH = canvas.clientHeight || 185;
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
@@ -581,7 +858,6 @@ export function renderBeltCanvas(
 
   const toX = (z: number) => startX + (zMax - z) * scale;
 
-  // Draw subtle belt link rails vertically across the propulsion zone
   if (items.length >= 2) {
     const linkZ = zMin + (0 - zMin) * 0.45;
     const linkX = toX(linkZ);
