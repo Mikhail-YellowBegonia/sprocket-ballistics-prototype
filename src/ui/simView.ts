@@ -2,6 +2,12 @@ import { t, type I18nKey, type Locale } from '../i18n';
 import { computeGeometry, type ComputedGeometry } from '../model/geometry';
 import { computeMassProperties, type MassProperties } from '../model/mass';
 import {
+  clampExternalConfig,
+  simulateExternalBallistics,
+  type ExternalBallisticsResult,
+  type ExternalConfig,
+} from '../model/sim/externalBallistics';
+import {
   clampGunConfig,
   simulateInternalBallistics,
   type GunConfig,
@@ -10,26 +16,30 @@ import {
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { escapeHtml, formatMass } from './helpers';
-import { drawRetroChart } from './retroChart';
+import { drawRetroChart, type ChartSeries } from './retroChart';
 
-export type SimSubTab = 'internal';
-export type CurveXAxis = 'travel' | 'time';
+export type SimSubTab = 'ballistics';
+export type StabilityPlotMode = 'potential' | 'moment';
 
 export interface SimViewState {
   subTab: SimSubTab;
   gun: GunConfig;
-  curveXAxis: CurveXAxis;
+  ext: ExternalConfig;
+  stabilityPlot: StabilityPlotMode;
 }
 
 export function createSimViewState(): SimViewState {
   return {
-    subTab: 'internal',
+    subTab: 'ballistics',
     gun: {
       barrelCalibers: 48,
       twistCalibers: 25,
       grooveCount: 6,
     },
-    curveXAxis: 'travel',
+    ext: {
+      maxRangeM: 2000,
+    },
+    stabilityPlot: 'potential',
   };
 }
 
@@ -43,14 +53,30 @@ export interface SimViewContext {
 const CANVAS_BG = '#eef4f5';
 
 /**
- * Draws the complete round (no grid, no reference lines) with the n-groove
- * sinusoidal rifling projection in the blank area above the round.
+ * Builds a filtered geometry containing only the flying body:
+ * non-discarding warhead layers + rocket stages (propellant stages hidden).
  */
-function renderRoundAndRiflingCanvas(
+function buildFlyingGeometry(geom: ComputedGeometry): ComputedGeometry {
+  return {
+    ...geom,
+    warheadLayers: geom.warheadLayers.filter((wl) => !wl.layer.discarding),
+    propulsionStages: geom.propulsionStages.filter((ps) => ps.renderMode === 'rocket'),
+    outerContour: [], // omit full-round contour so hidden propellant isn't outlined
+  };
+}
+
+/**
+ * Draws:
+ * 1) Upper strip: Win98-styled n-groove rifling sine projection (10x visual pitch).
+ * 2) Lower area: Half-cut flying body (upper half solid, lower half faint ghost)
+ *    with downward (+Y) filled Drag-per-Section profile + CoM (⊕) and Cp (◈) markers.
+ */
+function renderAeroAndRiflingCanvas(
   canvas: HTMLCanvasElement,
   geom: ComputedGeometry,
   materialMap: Map<string, Material>,
   gun: GunConfig,
+  ext: ExternalBallisticsResult,
   locale: Locale,
 ): void {
   const ctx = canvas.getContext('2d');
@@ -58,7 +84,7 @@ function renderRoundAndRiflingCanvas(
 
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 720;
-  const cssH = canvas.clientHeight || 300;
+  const cssH = canvas.clientHeight || 310;
   if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
@@ -68,41 +94,45 @@ function renderRoundAndRiflingCanvas(
   ctx.fillStyle = CANVAS_BG;
   ctx.fillRect(0, 0, cssW, cssH);
 
-  const { zMin, zMax, rMax } = geom.bounds;
+  const flyGeom = buildFlyingGeometry(geom);
+  const zMin = ext.valid ? ext.flyZMin : geom.bounds.zMin;
+  const zMax = ext.valid ? ext.flyZMax : geom.bounds.zMax;
   const spanZ = Math.max(10, zMax - zMin);
   const caliberMm = Math.max(1, geom.summary.warheadMaxDiameter);
   const boreRadiusMm = caliberMm / 2;
+  const flyRMax = Math.max(5, ext.valid ? ext.flyRefDiamMm / 2 : geom.bounds.rMax);
 
-  // Allocate upper strip for rifling projection and lower area for complete round
   const padX = 28;
-  const padTop = 26;
-  const padBottom = 20;
-  const gapBetween = 18;
+  const padTop = 24;
+  const padBottom = 22;
+  const gapBetween = 20;
   const availW = Math.max(80, cssW - padX * 2);
-  const availH = Math.max(80, cssH - padTop - padBottom - gapBetween);
+  const availH = Math.max(100, cssH - padTop - padBottom - gapBetween);
 
-  // Total vertical world span: bore diameter (rifling strip) + round max diameter
-  const totalWorldH = Math.max(20, boreRadiusMm * 2 + rMax * 2);
+  // Reserve vertical space: rifling strip + upper half of flying body + lower drag chart height
+  const dragBandRatio = 1.25; // lower drag plot height relative to flyRMax
+  const totalWorldH = Math.max(20, boreRadiusMm * 2 + flyRMax * (1 + dragBandRatio));
   const scale = Math.min(availW / spanZ, availH / totalWorldH);
 
   const drawW = spanZ * scale;
   const startX = padX + (availW - drawW) / 2;
 
-  const riflingHalfH = Math.max(14, Math.min(availH * 0.34, boreRadiusMm * scale));
-  const roundHalfH = Math.max(10, rMax * scale);
-  const contentH = riflingHalfH * 2 + gapBetween + roundHalfH * 2;
+  const riflingHalfH = Math.max(13, Math.min(availH * 0.26, boreRadiusMm * scale));
+  const upperHalfH = Math.max(12, flyRMax * scale);
+  const dragPlotH = Math.max(36, Math.min(availH * 0.42, flyRMax * dragBandRatio * scale));
+
+  const contentH = riflingHalfH * 2 + gapBetween + upperHalfH + dragPlotH;
   const topY = padTop + Math.max(0, (availH - contentH) * 0.5);
 
   const riflingCenterY = topY + riflingHalfH;
-  const roundCenterY = topY + riflingHalfH * 2 + gapBetween + roundHalfH;
+  const axisY = Math.round(topY + riflingHalfH * 2 + gapBetween + upperHalfH) + 0.5;
 
-  // --- 1. Upper Rifling Projection (parallel to round axis) ---
+  // --- 1. Upper Rifling Projection ---
   const stripLeft = padX;
   const stripRight = cssW - padX;
   const nGrooves = gun.grooveCount;
   const isSmoothbore = gun.twistCalibers === 0;
 
-  // Classic Win98 / CAD recessed bore strip
   const topWallY = Math.floor(riflingCenterY - riflingHalfH);
   const botWallY = Math.floor(riflingCenterY + riflingHalfH);
   const stripH = Math.max(4, botWallY - topWallY);
@@ -110,7 +140,6 @@ function renderRoundAndRiflingCanvas(
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(stripLeft, topWallY, stripRight - stripLeft, stripH);
 
-  // Double-line bore wall (crisp black inner wall + gray outer casing line)
   ctx.strokeStyle = '#808080';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -130,13 +159,13 @@ function renderRoundAndRiflingCanvas(
   ctx.stroke();
 
   if (isSmoothbore) {
-    // Limit pitch -> infinity: straight parallel horizontal lines
     ctx.save();
     ctx.strokeStyle = '#808080';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 3]);
     for (let k = 0; k < nGrooves; k++) {
-      const y = Math.floor(riflingCenterY + riflingHalfH * Math.sin((2 * Math.PI * k) / nGrooves)) + 0.5;
+      const y =
+        Math.floor(riflingCenterY + riflingHalfH * Math.sin((2 * Math.PI * k) / nGrooves)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(stripLeft, y);
       ctx.lineTo(stripRight, y);
@@ -144,13 +173,9 @@ function renderRoundAndRiflingCanvas(
     }
     ctx.restore();
   } else {
-    // 10x visual exaggeration: e.g. 25d -> 2.5d
     const visualPitchMm = (gun.twistCalibers / 10) * caliberMm;
     const visualPitchPx = Math.max(10, visualPitchMm * scale);
     const omega = (2 * Math.PI) / visualPitchPx;
-    const sampleStepPx = 2;
-
-    // Two passes: back-side (cos < 0) crisp gray dashed, then front-side (cos >= 0) Win98 navy solid
     for (const pass of ['back', 'front'] as const) {
       ctx.save();
       if (pass === 'back') {
@@ -161,17 +186,15 @@ function renderRoundAndRiflingCanvas(
         ctx.strokeStyle = '#000080';
         ctx.lineWidth = 1.3;
       }
-
       for (let k = 0; k < nGrooves; k++) {
         const phase = (2 * Math.PI * k) / nGrooves;
         let drawing = false;
         ctx.beginPath();
-        for (let px = stripLeft; px <= stripRight; px += sampleStepPx) {
+        for (let px = stripLeft; px <= stripRight; px += 2) {
           const theta = omega * (px - stripLeft) + phase;
           const isFront = Math.cos(theta) >= 0;
           const active = pass === 'front' ? isFront : !isFront;
           const py = riflingCenterY - riflingHalfH * Math.sin(theta);
-
           if (active) {
             if (!drawing) {
               ctx.moveTo(px, py);
@@ -189,7 +212,6 @@ function renderRoundAndRiflingCanvas(
     }
   }
 
-  // Strip caption
   ctx.fillStyle = '#000000';
   ctx.font = '11px Tahoma, sans-serif';
   const caption = isSmoothbore
@@ -201,138 +223,391 @@ function renderRoundAndRiflingCanvas(
       });
   ctx.fillText(caption, stripLeft, Math.max(13, topWallY - 6));
 
-  // --- 2. Complete Round (no grid, no reference lines) ---
+  // --- 2. Half-Cut Flying Body (upper half solid, lower half subtle 14% ghost) ---
   const toX = (z: number) => startX + (zMax - z) * scale;
-  const toY = (r: number) => roundCenterY - r * scale;
-  drawRoundAt(ctx, geom, materialMap, toX, toY);
+  const toY = (r: number) => axisY - r * scale;
+
+  // Lower half faint ghost
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, axisY, cssW, cssH - axisY);
+  ctx.clip();
+  ctx.globalAlpha = 0.14;
+  drawRoundAt(ctx, flyGeom, materialMap, toX, toY);
+  ctx.restore();
+
+  // Upper half crisp solid
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, cssW, axisY);
+  ctx.clip();
+  drawRoundAt(ctx, flyGeom, materialMap, toX, toY);
+  ctx.restore();
+
+  // --- 3. Downward (+Y) Drag-per-Section Filled Curve ---
+  if (ext.valid && ext.dragProfile.length >= 2) {
+    const maxD = Math.max(1e-4, ...ext.dragProfile.map((p) => p.totalDensity));
+    const xTip = toX(zMax);
+    const xTail = toX(zMin);
+
+    // Filled area under drag curve
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(toX(ext.dragProfile[0].z), axisY);
+    for (const pt of ext.dragProfile) {
+      const px = toX(pt.z);
+      const py = axisY + (pt.totalDensity / maxD) * dragPlotH;
+      ctx.lineTo(px, py);
+    }
+    ctx.lineTo(toX(ext.dragProfile[ext.dragProfile.length - 1].z), axisY);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(204, 32, 16, 0.22)';
+    ctx.fill();
+
+    // Crisp polyline border
+    ctx.strokeStyle = '#cc0000';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ext.dragProfile.forEach((pt, idx) => {
+      const px = toX(pt.z);
+      const py = axisY + (pt.totalDensity / maxD) * dragPlotH;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+
+    // Subtle label in lower-left
+    ctx.fillStyle = '#800000';
+    ctx.font = '10px Tahoma, sans-serif';
+    ctx.fillText(
+      t(locale, 'sim_drag_profile_lbl', {
+        mach: ext.evalMach.toFixed(2),
+        cd: ext.cdTotal.toFixed(3),
+      }),
+      Math.max(padX, Math.min(xTip, xTail)),
+      Math.min(cssH - 6, axisY + dragPlotH + 13),
+    );
+    ctx.restore();
+  }
+
+  // Axis baseline (separating upper half-cut round & lower drag profile)
+  ctx.save();
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(Math.max(padX - 6, toX(zMax) - 10), axisY);
+  ctx.lineTo(Math.min(cssW - padX + 6, toX(zMin) + 10), axisY);
+  ctx.stroke();
+  ctx.restore();
+
+  // --- 4. CoM (⊕) and Cp (◈) Markers on Axis ---
+  if (ext.valid) {
+    // CoM (navy ⊕)
+    const comX = toX(ext.flyComZ);
+    drawComMarker(ctx, comX, axisY, 'Cm');
+
+    // Cp (dark green ◈ if behind CoM, crimson ◈ if ahead of CoM)
+    const cpX = toX(ext.cpZ);
+    const cpColor = ext.staticMarginCal >= 0 ? '#008000' : '#cc0000';
+    drawCpMarker(ctx, cpX, axisY, cpColor, 'Cp');
+  }
+}
+
+function drawComMarker(ctx: CanvasRenderingContext2D, cx: number, cy: number, label: string): void {
+  const rad = 5;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.fillStyle = '#000080';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, rad, -Math.PI / 2, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, rad, Math.PI / 2, Math.PI);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#000080';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.font = 'bold 10px Tahoma, sans-serif';
+  ctx.fillStyle = '#000080';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, cx, cy - rad - 3);
+  ctx.restore();
+}
+
+function drawCpMarker(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  color: string,
+  label: string,
+): void {
+  const r = 5;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r);
+  ctx.lineTo(cx + r, cy);
+  ctx.lineTo(cx, cy + r);
+  ctx.lineTo(cx - r, cy);
+  ctx.closePath();
+  ctx.fillStyle = '#ffffff';
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.font = 'bold 10px Tahoma, sans-serif';
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.fillText(label, cx, cy + r + 10);
+  ctx.restore();
 }
 
 /**
- * Draws the Gun Bore Pressure & Velocity vs Travel/Time curve using the Win98/Excel 2000 chart style.
+ * Chart 1: Split-Scale Stitched Internal + External Velocity (+ Bore Pressure in left slice).
+ * Left 25% of X-axis = In-Bore (0..L_barrel); Right 75% = Atmospheric Flight (0..maxRangeM).
  */
-function renderBoreCurveCanvas(
+function renderStitchedVelocityChart(
   canvas: HTMLCanvasElement,
-  res: InternalBallisticsResult,
-  xAxis: CurveXAxis,
+  ib: InternalBallisticsResult,
+  ext: ExternalBallisticsResult,
   locale: Locale,
 ): void {
-  if (!res.valid) {
+  if (!ib.valid || !ext.valid) {
     drawRetroChart(canvas, {
       xMax: 1,
       xUnit: 'm',
       leftMax: 100,
-      leftUnit: 'MPa',
-      leftColor: '#cc0000',
+      leftUnit: 'm/s',
+      leftColor: '#000080',
       series: [],
-      emptyMessage: t(locale, (res.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
+      emptyMessage: t(locale, (ib.errorReason ?? ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
     });
     return;
   }
 
-  const pts = res.boreSamples;
-  if (pts.length < 2) return;
+  const SPLIT = 0.25;
+  const barrelLen = Math.max(0.05, ib.barrelLengthM);
+  const maxRange = Math.max(100, ext.maxRangeM);
 
-  const getX = (p: (typeof pts)[number]) => (xAxis === 'travel' ? p.xM : p.tMs);
-  const xMax = Math.max(1e-4, getX(pts[pts.length - 1]));
-  const pMax = Math.max(10, res.peakBreechPressureMPa) * 1.15;
-  const vMax = Math.max(10, res.muzzleVelocityMs) * 1.15;
+  const velPts: { x: number; y: number }[] = [];
+  const pPts: { x: number; y: number }[] = [];
 
-  const vLines = [];
-  if (res.burnoutTravelM !== null) {
-    const burnoutSample = pts.find((p) => p.burnFrac >= 0.999);
-    const bx = burnoutSample ? getX(burnoutSample) : res.burnoutTravelM;
-    if (bx > 0 && bx < xMax) {
-      vLines.push({ x: bx, label: t(locale, 'sim_burnout'), color: '#404040' });
+  if (ib.mode !== 'pure_rocket' && ib.boreSamples.length >= 2) {
+    for (const s of ib.boreSamples) {
+      const nx = Math.min(SPLIT, (s.xM / barrelLen) * SPLIT);
+      velPts.push({ x: nx, y: s.vMs });
+      pPts.push({ x: nx, y: s.pBreechMPa });
     }
+  } else {
+    // Pure rocket tube launch ramp
+    velPts.push({ x: 0, y: 0 });
+    velPts.push({ x: SPLIT, y: ib.muzzleVelocityMs });
+  }
+
+  for (const s of ext.flightSamples) {
+    const nx = SPLIT + Math.min(1, s.xM / maxRange) * (1 - SPLIT);
+    velPts.push({ x: nx, y: s.vMs });
+  }
+
+  const vMax = Math.max(50, ib.muzzleVelocityMs, ext.peakFlightVelocityMs) * 1.15;
+  const pMax = Math.max(10, ib.peakBreechPressureMPa) * 1.15;
+  const hasPressure = pPts.length >= 2 && ib.peakBreechPressureMPa > 1;
+
+  const series: ChartSeries[] = [
+    {
+      label: t(locale, 'sim_legend_vel'),
+      axis: 'left',
+      color: '#000080',
+      lineWidth: 1.8,
+      points: velPts,
+    },
+  ];
+  if (hasPressure) {
+    series.push({
+      label: t(locale, 'sim_legend_pbreech'),
+      axis: 'right',
+      color: '#cc0000',
+      lineWidth: 1.5,
+      points: pPts,
+    });
   }
 
   drawRetroChart(canvas, {
-    xMax,
-    xUnit: xAxis === 'travel' ? 'm' : 'ms',
-    xDecimals: 2,
-    leftMax: pMax,
-    leftUnit: 'MPa',
-    leftColor: '#cc0000',
-    rightMax: vMax,
-    rightUnit: 'm/s',
-    rightColor: '#000080',
+    xMin: 0,
+    xMax: 1,
+    xUnit: '',
+    xTickFormatter: (nx: number) => {
+      if (nx <= 0.01) return '0 m';
+      if (Math.abs(nx - SPLIT) < 0.06) return `${barrelLen.toFixed(1)}m (${t(locale, 'sim_muzzle_short')})`;
+      if (nx < SPLIT) return `${((nx / SPLIT) * barrelLen).toFixed(1)} m`;
+      const rangeM = ((nx - SPLIT) / (1 - SPLIT)) * maxRange;
+      return `${Math.round(rangeM)} m`;
+    },
+    leftMin: 0,
+    leftMax: vMax,
+    leftUnit: 'm/s',
+    leftColor: '#000080',
+    rightMin: hasPressure ? 0 : undefined,
+    rightMax: hasPressure ? pMax : undefined,
+    rightUnit: hasPressure ? 'MPa' : undefined,
+    rightColor: '#cc0000',
+    series,
+    splitRegion: {
+      xEnd: SPLIT,
+      label: t(locale, 'sim_inbore_zone'),
+      fill: '#f2efe6',
+    },
+    peakMarkers: hasPressure
+      ? [
+          {
+            x: (ib.peakPressureAtM / barrelLen) * SPLIT,
+            y: ib.peakBreechPressureMPa,
+            axis: 'right',
+            label: `${ib.peakBreechPressureMPa.toFixed(0)} MPa`,
+            color: '#cc0000',
+          },
+        ]
+      : undefined,
+  });
+}
+
+/**
+ * Chart 2: Unified Stability Chart (Pure Aero vs Net Aero+Spin) over AoA -15°..+15°.
+ */
+function renderStabilityChart(
+  canvas: HTMLCanvasElement,
+  ext: ExternalBallisticsResult,
+  mode: StabilityPlotMode,
+  locale: Locale,
+): void {
+  if (!ext.valid || ext.stabilityCurve.length < 2) {
+    drawRetroChart(canvas, {
+      xMin: -15,
+      xMax: 15,
+      xUnit: '°',
+      leftMin: -10,
+      leftMax: 10,
+      leftUnit: mode === 'potential' ? 'J' : 'N·m',
+      leftColor: '#000080',
+      series: [],
+      emptyMessage: t(locale, (ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
+    });
+    return;
+  }
+
+  const aeroPts = ext.stabilityCurve.map((p) => ({
+    x: p.aoaDeg,
+    y: mode === 'potential' ? p.uAeroJ : p.mAeroNm,
+  }));
+  const netPts = ext.stabilityCurve.map((p) => ({
+    x: p.aoaDeg,
+    y: mode === 'potential' ? p.uNetJ : p.mNetNm,
+  }));
+
+  const allY = [...aeroPts.map((p) => p.y), ...netPts.map((p) => p.y)];
+  const rawMin = Math.min(0, ...allY);
+  const rawMax = Math.max(0, ...allY);
+  const absMax = Math.max(1, Math.abs(rawMin), Math.abs(rawMax)) * 1.15;
+  const leftMin = rawMin < -1e-4 ? -absMax : 0;
+  const leftMax = rawMax > 1e-4 ? absMax : 0;
+  const netColor =
+    ext.stabilityStatus === 'stable'
+      ? '#008000'
+      : ext.stabilityStatus === 'marginal'
+        ? '#806000'
+        : '#cc0000';
+
+  drawRetroChart(canvas, {
+    xMin: -15,
+    xMax: 15,
+    xUnit: '°',
+    xDecimals: 0,
+    leftMin,
+    leftMax: leftMax <= leftMin ? leftMin + 1 : leftMax,
+    leftUnit: mode === 'potential' ? 'J' : 'N·m',
+    leftColor: '#000000',
     series: [
       {
-        label: t(locale, 'sim_legend_pbreech'),
+        label: t(locale, 'sim_stab_aero_only'),
         axis: 'left',
-        color: '#cc0000',
-        lineWidth: 1.8,
-        points: pts.map((p) => ({ x: getX(p), y: p.pBreechMPa })),
-      },
-      {
-        label: t(locale, 'sim_legend_pbase'),
-        axis: 'left',
-        color: '#800000',
+        color: '#808080',
         dashed: true,
-        lineWidth: 1.3,
-        points: pts.map((p) => ({ x: getX(p), y: p.pBaseMPa })),
+        lineWidth: 1.4,
+        points: aeroPts,
       },
       {
-        label: t(locale, 'sim_legend_vel'),
-        axis: 'right',
-        color: '#000080',
-        lineWidth: 1.6,
-        points: pts.map((p) => ({ x: getX(p), y: p.vMs })),
-      },
-    ],
-    vLines,
-    peakMarkers: [
-      {
-        x: xAxis === 'travel' ? res.peakPressureAtM : res.peakPressureAtMs,
-        y: res.peakBreechPressureMPa,
+        label: t(locale, 'sim_stab_net'),
         axis: 'left',
-        label: `${res.peakBreechPressureMPa.toFixed(0)} MPa`,
-        color: '#cc0000',
+        color: netColor,
+        lineWidth: 2,
+        points: netPts,
       },
     ],
   });
 }
 
 /**
- * Draws the Rocket Boost Velocity (m/s) & Acceleration (g) vs Time (s) curve.
+ * Chart 3: Trajectory Drop y(x) (m) & Fall Angle (°) vs Range (m).
  */
-function renderRocketCurveCanvas(
+function renderTrajectoryChart(
   canvas: HTMLCanvasElement,
-  res: InternalBallisticsResult,
+  ext: ExternalBallisticsResult,
   locale: Locale,
 ): void {
-  const pts = res.rocketSamples;
-  if (!res.valid || pts.length < 2) return;
+  if (!ext.valid || ext.flightSamples.length < 2) {
+    drawRetroChart(canvas, {
+      xMax: ext.maxRangeM,
+      xUnit: 'm',
+      leftMin: -10,
+      leftMax: 0,
+      leftUnit: 'm',
+      leftColor: '#cc0000',
+      series: [],
+      emptyMessage: t(locale, (ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
+    });
+    return;
+  }
 
-  const xMax = Math.max(1e-4, pts[pts.length - 1].tS);
-  const vMax = Math.max(10, ...pts.map((p) => p.vMs)) * 1.12;
-  const aMax = Math.max(1, ...pts.map((p) => p.accelG)) * 1.15;
+  const pts = ext.flightSamples;
+  const minDrop = Math.min(-0.5, ...pts.map((p) => p.yDropM)) * 1.12;
+  const maxAngle = Math.max(1, ...pts.map((p) => p.fallAngleDeg)) * 1.15;
 
   drawRetroChart(canvas, {
-    xMax,
-    xUnit: 's',
-    xDecimals: 2,
-    leftMax: vMax,
-    leftUnit: 'm/s',
-    leftColor: '#000080',
-    rightMax: aMax,
-    rightUnit: 'g',
-    rightColor: '#008000',
+    xMin: 0,
+    xMax: Math.max(100, pts[pts.length - 1].xM),
+    xUnit: 'm',
+    xDecimals: 0,
+    leftMin: minDrop,
+    leftMax: 0,
+    leftUnit: 'Drop m',
+    leftColor: '#cc0000',
+    rightMin: 0,
+    rightMax: maxAngle,
+    rightUnit: 'deg',
+    rightColor: '#000080',
     series: [
       {
-        label: t(locale, 'sim_legend_rocket_v'),
+        label: t(locale, 'sim_legend_drop'),
         axis: 'left',
-        color: '#000080',
+        color: '#cc0000',
         lineWidth: 1.8,
-        points: pts.map((p) => ({ x: p.tS, y: p.vMs })),
+        points: pts.map((p) => ({ x: p.xM, y: p.yDropM })),
       },
       {
-        label: t(locale, 'sim_legend_rocket_a'),
+        label: t(locale, 'sim_legend_fall_angle'),
         axis: 'right',
-        color: '#008000',
+        color: '#000080',
         dashed: true,
         lineWidth: 1.5,
-        points: pts.map((p) => ({ x: p.tS, y: p.accelG })),
+        points: pts.map((p) => ({ x: p.xM, y: p.fallAngleDeg })),
       },
     ],
   });
@@ -347,16 +622,17 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
 
   const geom = computeGeometry(ctx.design);
   const mass: MassProperties = computeMassProperties(ctx.design, geom, matMap);
-  const gun = clampGunConfig(ctx.sim.gun);
-  ctx.sim.gun = gun;
+  ctx.sim.gun = clampGunConfig(ctx.sim.gun);
+  ctx.sim.ext = clampExternalConfig(ctx.sim.ext);
+  const gun = ctx.sim.gun;
+  const extCfg = ctx.sim.ext;
 
   const barrelMm = Math.round(gun.barrelCalibers * geom.summary.warheadMaxDiameter);
 
   container.innerHTML = `
     <div class="sim-shell">
       <div class="sim-subtabs">
-        <button class="sim-subtab active" data-subtab="internal">${tr('sim_tab_internal')}</button>
-        <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_external')}</button>
+        <button class="sim-subtab active" data-subtab="ballistics">${tr('sim_tab_ballistics')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_heat')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_ke')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_he')}</button>
@@ -379,6 +655,12 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
                   <span id="sim-twist-hint" class="sim-hint-val">${gun.twistCalibers === 0 ? tr('sim_smoothbore_tag') : `1:${gun.twistCalibers}d`}</span>
                 </span>
               </label>
+              <label>${tr('sim_max_range')}
+                <span class="sim-input-unit">
+                  <input id="sim-max-range" type="number" step="100" min="200" max="10000" value="${extCfg.maxRangeM}" /> m
+                  <span class="sim-hint-val">0° ISA</span>
+                </span>
+              </label>
             </div>
             <div class="sim-note">${tr('sim_ib_assumptions')}</div>
           </fieldset>
@@ -386,6 +668,18 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
           <fieldset>
             <legend>${tr('sim_sec_outputs')}</legend>
             <div id="sim-metrics-grid" class="summary-grid"></div>
+          </fieldset>
+
+          <fieldset>
+            <legend>${tr('sim_sec_stability')}</legend>
+            <div class="row">
+              <label><input type="radio" name="sim-stab-mode" value="potential" ${ctx.sim.stabilityPlot === 'potential' ? 'checked' : ''} /> ${tr('sim_stab_potential')}</label>
+              <label><input type="radio" name="sim-stab-mode" value="moment" ${ctx.sim.stabilityPlot === 'moment' ? 'checked' : ''} /> ${tr('sim_stab_moment')}</label>
+              <span id="sim-stab-badge" class="stab-badge"></span>
+            </div>
+            <div class="canvas-frame">
+              <canvas id="sim-stability-canvas" style="height: 195px;"></canvas>
+            </div>
           </fieldset>
 
           <fieldset id="sim-rocket-fieldset" style="display: none;">
@@ -396,29 +690,25 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
 
         <div class="sim-col-right">
           <fieldset>
-            <legend>${tr('sim_sec_visual')}</legend>
+            <legend>${tr('sim_sec_visual_aero')}</legend>
             <div class="canvas-frame">
-              <canvas id="sim-round-canvas" style="height: 290px;"></canvas>
+              <canvas id="sim-round-canvas" style="height: 300px;"></canvas>
             </div>
           </fieldset>
 
-          <fieldset id="sim-bore-curve-fs">
-            <legend>${tr('sim_sec_curve')}</legend>
-            <div class="row" id="sim-curve-toolbar">
-              <span>${tr('sim_xaxis')}:</span>
-              <label><input type="radio" name="sim-xaxis" value="travel" ${ctx.sim.curveXAxis === 'travel' ? 'checked' : ''} /> ${tr('sim_xaxis_travel')}</label>
-              <label><input type="radio" name="sim-xaxis" value="time" ${ctx.sim.curveXAxis === 'time' ? 'checked' : ''} /> ${tr('sim_xaxis_time')}</label>
-            </div>
+          <fieldset>
+            <legend>${tr('sim_sec_stitched_curve')}</legend>
             <div class="canvas-frame">
-              <canvas id="sim-curve-canvas" style="height: 220px;"></canvas>
+              <canvas id="sim-stitched-canvas" style="height: 220px;"></canvas>
             </div>
           </fieldset>
 
-          <fieldset id="sim-rocket-curve-fs" style="display: none;">
-            <legend>${tr('sim_sec_rocket_curve')}</legend>
-            <div class="canvas-frame">
-              <canvas id="sim-rocket-curve-canvas" style="height: 200px;"></canvas>
+          <fieldset>
+            <legend>${tr('sim_sec_trajectory')}</legend>
+            <div class="canvas-frame" style="margin-bottom: 6px;">
+              <canvas id="sim-traj-canvas" style="height: 195px;"></canvas>
             </div>
+            <div id="sim-range-table"></div>
           </fieldset>
         </div>
       </div>
@@ -426,74 +716,96 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
   `;
 
   function updateSimOutputs(): void {
-    const curGun = clampGunConfig(ctx.sim.gun);
-    ctx.sim.gun = curGun;
-    const res = simulateInternalBallistics(ctx.design, geom, mass, matMap, curGun);
+    ctx.sim.gun = clampGunConfig(ctx.sim.gun);
+    ctx.sim.ext = clampExternalConfig(ctx.sim.ext);
+    const curGun = ctx.sim.gun;
+    const curExt = ctx.sim.ext;
+
+    const ib = simulateInternalBallistics(ctx.design, geom, mass, matMap, curGun);
+    const ext = simulateExternalBallistics(ctx.design, geom, mass, matMap, ib, curExt);
 
     const barrelMmEl = container.querySelector<HTMLElement>('#sim-barrel-mm');
-    if (barrelMmEl) {
-      barrelMmEl.textContent = `(${Math.round(res.barrelLengthM * 1000)} mm)`;
-    }
+    if (barrelMmEl) barrelMmEl.textContent = `(${Math.round(ib.barrelLengthM * 1000)} mm)`;
+
     const twistHintEl = container.querySelector<HTMLElement>('#sim-twist-hint');
     if (twistHintEl) {
-      twistHintEl.textContent = curGun.twistCalibers === 0
-        ? tr('sim_smoothbore_tag')
-        : `1:${curGun.twistCalibers}d`;
+      twistHintEl.textContent =
+        curGun.twistCalibers === 0 ? tr('sim_smoothbore_tag') : `1:${curGun.twistCalibers}d`;
     }
 
+    // Metrics summary
     const metricsEl = container.querySelector<HTMLElement>('#sim-metrics-grid');
     if (metricsEl) {
-      if (!res.valid) {
+      if (!ib.valid || !ext.valid) {
         metricsEl.innerHTML = `<div class="diag-error" style="grid-column: 1 / -1;">${escapeHtml(
-          tr((res.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
+          tr((ib.errorReason ?? ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
         )}</div>`;
       } else {
         const modeLabel =
-          res.mode === 'pure_rocket'
+          ib.mode === 'pure_rocket'
             ? tr('sim_mode_rocket')
-            : res.mode === 'hybrid'
+            : ib.mode === 'hybrid'
               ? tr('sim_mode_hybrid')
               : tr('sim_mode_gun');
-        const spinStr = res.isSmoothbore
+        const spinStr = ib.isSmoothbore
           ? tr('sim_smoothbore_tag')
-          : `${Math.round(res.spinRpm).toLocaleString()} RPM`;
-        const riflingStr = res.isSmoothbore
+          : `${Math.round(ib.spinRpm).toLocaleString()} RPM`;
+        const riflingStr = ib.isSmoothbore
           ? '0 (0.0%)'
-          : `${res.riflingLossKJ.toFixed(1)} kJ (${res.riflingLossPct.toFixed(1)}%)`;
+          : `${ib.riflingLossKJ.toFixed(1)} kJ (${ib.riflingLossPct.toFixed(1)}%)`;
         const pPeakStr =
-          res.mode === 'pure_rocket'
-            ? '—'
-            : `${res.peakBreechPressureMPa.toFixed(1)} MPa`;
-        const burnoutStr =
-          res.mode === 'pure_rocket'
-            ? '—'
-            : `${(res.burnoutFrac * 100).toFixed(0)}%${
-                res.burnoutTravelM !== null ? ` @ ${res.burnoutTravelM.toFixed(2)} m` : ''
-              }`;
+          ib.mode === 'pure_rocket' ? '—' : `${ib.peakBreechPressureMPa.toFixed(1)} MPa`;
+        const sgStr =
+          ext.gyroStabilitySg === null
+            ? `SM +${ext.staticMarginCal.toFixed(2)} d`
+            : `Sg = ${ext.gyroStabilitySg.toFixed(2)}`;
+        const trimItem =
+          ib.mode === 'pure_rocket'
+            ? `<div class="summary-item"><span>${tr('sim_out_trim_aoa')}</span><span class="summary-val">${ext.maxTrimAoADeg.toFixed(1)}°</span></div>`
+            : `<div class="summary-item"><span>${tr('sim_out_recoil')}</span><span class="summary-val">${ib.recoilImpulseKNs.toFixed(2)} kN·s</span></div>`;
 
         metricsEl.innerHTML = `
           <div class="summary-item"><span>${tr('sim_out_mode')}</span><span class="summary-val">${modeLabel}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_caliber')}</span><span class="summary-val">${res.caliberMm} mm / L${curGun.barrelCalibers}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_v0')}</span><span class="summary-val">${res.muzzleVelocityMs.toFixed(1)} m/s</span></div>
-          <div class="summary-item"><span>${tr('sim_out_vpeak')}</span><span class="summary-val">${res.peakVelocityMs.toFixed(1)} m/s</span></div>
-          <div class="summary-item"><span>${tr('sim_out_e0')}</span><span class="summary-val">${res.flightMuzzleEnergyMJ.toFixed(2)} MJ</span></div>
+          <div class="summary-item"><span>${tr('sim_out_caliber')}</span><span class="summary-val">${ib.caliberMm} mm / L${curGun.barrelCalibers}</span></div>
+          <div class="summary-item"><span>${tr('sim_out_v0')}</span><span class="summary-val">${ib.muzzleVelocityMs.toFixed(1)} m/s</span></div>
+          <div class="summary-item"><span>${tr('sim_out_vpeak_air')}</span><span class="summary-val">${ext.peakFlightVelocityMs.toFixed(1)} m/s</span></div>
+          <div class="summary-item"><span>${tr('sim_out_e0')}</span><span class="summary-val">${ib.flightMuzzleEnergyMJ.toFixed(2)} MJ</span></div>
           <div class="summary-item"><span>${tr('sim_out_ppeak')}</span><span class="summary-val">${pPeakStr}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_amax')}</span><span class="summary-val">${Math.round(res.peakAccelG).toLocaleString()} g</span></div>
-          <div class="summary-item"><span>${tr('sim_out_bore_t')}</span><span class="summary-val">${res.mode === 'pure_rocket' ? `${res.totalRocketBurnS.toFixed(2)} s` : `${res.boreTimeMs.toFixed(2)} ms`}</span></div>
           <div class="summary-item"><span>${tr('sim_out_spin')}</span><span class="summary-val">${spinStr}</span></div>
           <div class="summary-item"><span>${tr('sim_out_rifling_loss')}</span><span class="summary-val">${riflingStr}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_recoil')}</span><span class="summary-val">${res.recoilImpulseKNs.toFixed(2)} kN·s</span></div>
-          <div class="summary-item"><span>${tr('sim_out_burnout')}</span><span class="summary-val">${burnoutStr}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_inbore_m')}</span><span class="summary-val">${formatMass(res.inBoreMassKg)}</span></div>
-          <div class="summary-item"><span>${tr('sim_out_prop_m')}</span><span class="summary-val">${formatMass(res.gunPropellantMassKg)} / ${formatMass(res.rocketPropellantMassKg)}</span></div>
+          <div class="summary-item"><span>${tr('sim_out_cd')}</span><span class="summary-val">${ext.cdTotal.toFixed(3)} (M${ext.evalMach.toFixed(2)})</span></div>
+          <div class="summary-item"><span>${tr('sim_out_cd_parts')}</span><span class="summary-val">W:${ext.cdWave.toFixed(2)} F:${ext.cdFriction.toFixed(2)} B:${ext.cdBase.toFixed(2)}</span></div>
+          <div class="summary-item"><span>${tr('sim_out_com_cp')}</span><span class="summary-val">${ext.flyComZ.toFixed(0)} / ${ext.cpZ.toFixed(0)} mm</span></div>
+          <div class="summary-item"><span>${tr('sim_out_stab')}</span><span class="summary-val">${sgStr}</span></div>
+          ${trimItem}
+          <div class="summary-item"><span>${tr('sim_out_amax')}</span><span class="summary-val">${Math.round(ib.peakAccelG).toLocaleString()} g</span></div>
         `;
       }
     }
 
+    // Stability badge
+    const badgeEl = container.querySelector<HTMLElement>('#sim-stab-badge');
+    if (badgeEl) {
+      if (!ext.valid) {
+        badgeEl.textContent = '';
+        badgeEl.className = 'stab-badge';
+      } else {
+        const key: I18nKey =
+          ext.stabilityStatus === 'stable'
+            ? 'sim_stab_ok'
+            : ext.stabilityStatus === 'marginal'
+              ? 'sim_stab_marginal'
+              : 'sim_stab_unstable';
+        badgeEl.textContent = tr(key);
+        badgeEl.className = `stab-badge ${ext.stabilityStatus}`;
+      }
+    }
+
+    // Rocket stages table
     const rocketFs = container.querySelector<HTMLElement>('#sim-rocket-fieldset');
     const rocketTbl = container.querySelector<HTMLElement>('#sim-rocket-table');
     if (rocketFs && rocketTbl) {
-      if (res.valid && res.rocketStages.length > 0) {
+      if (ib.valid && ib.rocketStages.length > 0) {
         rocketFs.style.display = '';
         rocketTbl.innerHTML = `
           <table class="data-table">
@@ -504,22 +816,20 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
                 <th>${tr('col_burn')}</th>
                 <th>Isp (s)</th>
                 <th>${tr('sim_rkt_thrust')}</th>
-                <th>Δv (m/s)</th>
-                <th>v<sub>end</sub> (m/s)</th>
+                <th>Δv<sub>vac</sub></th>
               </tr>
             </thead>
             <tbody>
-              ${res.rocketStages
+              ${ib.rocketStages
                 .map(
                   (st) => `
                 <tr>
                   <td>#${st.stageIndex}</td>
                   <td>${formatMass(st.propMassKg)}</td>
-                  <td>${st.burnTimeS.toFixed(2)}</td>
+                  <td>${st.burnTimeS.toFixed(2)} s</td>
                   <td>${st.ispS.toFixed(0)}</td>
                   <td>${st.thrustKN.toFixed(1)} kN</td>
-                  <td>+${st.deltaVMs.toFixed(1)}</td>
-                  <td>${st.vAfterMs.toFixed(1)}</td>
+                  <td>+${st.deltaVMs.toFixed(0)} m/s</td>
                 </tr>
               `,
                 )
@@ -532,30 +842,73 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       }
     }
 
-    const boreCurveFs = container.querySelector<HTMLElement>('#sim-bore-curve-fs');
-    const rocketCurveFs = container.querySelector<HTMLElement>('#sim-rocket-curve-fs');
-    const showBoreCurve = !res.valid || res.mode !== 'pure_rocket';
-    const showRocketCurve = res.valid && res.rocketSamples.length >= 2;
-    if (boreCurveFs) boreCurveFs.style.display = showBoreCurve ? '' : 'none';
-    if (rocketCurveFs) rocketCurveFs.style.display = showRocketCurve ? '' : 'none';
+    // Range table
+    const rangeTblEl = container.querySelector<HTMLElement>('#sim-range-table');
+    if (rangeTblEl) {
+      if (ext.valid && ext.rangeTable.length > 0) {
+        const showTrim = ib.mode === 'pure_rocket';
+        rangeTblEl.innerHTML = `
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>${tr('sim_rt_range')}</th>
+                <th>${tr('sim_rt_vel')}</th>
+                <th>Mach</th>
+                <th>${tr('sim_rt_drop')}</th>
+                <th>${tr('sim_rt_angle')}</th>
+                <th>${tr('sim_rt_time')}</th>
+                <th>KE (MJ)</th>
+                ${showTrim ? `<th>AoA</th>` : ''}
+              </tr>
+            </thead>
+            <tbody>
+              ${ext.rangeTable
+                .map(
+                  (row) => `
+                <tr>
+                  <td>${row.rangeM} m</td>
+                  <td>${row.vMs.toFixed(0)} m/s</td>
+                  <td>${row.mach.toFixed(2)}</td>
+                  <td>${row.dropM.toFixed(2)} m</td>
+                  <td>${row.fallAngleDeg.toFixed(2)}°</td>
+                  <td>${row.timeS.toFixed(2)} s</td>
+                  <td>${row.energyMJ.toFixed(2)}</td>
+                  ${showTrim ? `<td>${row.trimAoADeg.toFixed(1)}°</td>` : ''}
+                </tr>
+              `,
+                )
+                .join('')}
+            </tbody>
+          </table>
+        `;
+      } else {
+        rangeTblEl.innerHTML = '';
+      }
+    }
 
+    // Canvases
     const roundCanvas = container.querySelector<HTMLCanvasElement>('#sim-round-canvas');
     if (roundCanvas) {
-      renderRoundAndRiflingCanvas(roundCanvas, geom, matMap, curGun, ctx.locale);
+      renderAeroAndRiflingCanvas(roundCanvas, geom, matMap, curGun, ext, ctx.locale);
     }
 
-    const curveCanvas = container.querySelector<HTMLCanvasElement>('#sim-curve-canvas');
-    if (curveCanvas && showBoreCurve) {
-      renderBoreCurveCanvas(curveCanvas, res, ctx.sim.curveXAxis, ctx.locale);
+    const stitchedCanvas = container.querySelector<HTMLCanvasElement>('#sim-stitched-canvas');
+    if (stitchedCanvas) {
+      renderStitchedVelocityChart(stitchedCanvas, ib, ext, ctx.locale);
     }
 
-    const rocketCurveCanvas = container.querySelector<HTMLCanvasElement>('#sim-rocket-curve-canvas');
-    if (rocketCurveCanvas && showRocketCurve) {
-      renderRocketCurveCanvas(rocketCurveCanvas, res, ctx.locale);
+    const stabCanvas = container.querySelector<HTMLCanvasElement>('#sim-stability-canvas');
+    if (stabCanvas) {
+      renderStabilityChart(stabCanvas, ext, ctx.sim.stabilityPlot, ctx.locale);
+    }
+
+    const trajCanvas = container.querySelector<HTMLCanvasElement>('#sim-traj-canvas');
+    if (trajCanvas) {
+      renderTrajectoryChart(trajCanvas, ext, ctx.locale);
     }
   }
 
-  // Bind inputs (integer clamping on change/input)
+  // Bind inputs
   const barrelInp = container.querySelector<HTMLInputElement>('#sim-barrel-cal');
   barrelInp?.addEventListener('input', () => {
     const val = parseInt(barrelInp.value, 10);
@@ -584,10 +937,24 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
     updateSimOutputs();
   });
 
-  container.querySelectorAll<HTMLInputElement>('input[name="sim-xaxis"]').forEach((radio) => {
+  const rangeInp = container.querySelector<HTMLInputElement>('#sim-max-range');
+  rangeInp?.addEventListener('input', () => {
+    const val = parseInt(rangeInp.value, 10);
+    if (Number.isFinite(val)) {
+      ctx.sim.ext.maxRangeM = Math.max(200, Math.min(10000, val));
+      updateSimOutputs();
+    }
+  });
+  rangeInp?.addEventListener('change', () => {
+    ctx.sim.ext = clampExternalConfig(ctx.sim.ext);
+    rangeInp.value = String(ctx.sim.ext.maxRangeM);
+    updateSimOutputs();
+  });
+
+  container.querySelectorAll<HTMLInputElement>('input[name="sim-stab-mode"]').forEach((radio) => {
     radio.addEventListener('change', () => {
       if (radio.checked) {
-        ctx.sim.curveXAxis = radio.value === 'time' ? 'time' : 'travel';
+        ctx.sim.stabilityPlot = radio.value === 'moment' ? 'moment' : 'potential';
         updateSimOutputs();
       }
     });

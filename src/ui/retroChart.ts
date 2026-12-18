@@ -26,20 +26,32 @@ export interface ChartPeakMarker {
   color: string;
 }
 
+export interface ChartSplitRegion {
+  /** Normalized or data-space x where the left shaded region ends */
+  xEnd: number;
+  label: string;
+  fill?: string;
+}
+
 export interface RetroChartSpec {
   xMin?: number;
   xMax: number;
   xUnit: string;
   xDecimals?: number;
+  /** Optional custom X tick formatter (e.g. for split-scale stitched charts) */
+  xTickFormatter?: (xVal: number) => string;
+  leftMin?: number;
   leftMax: number;
   leftUnit: string;
   leftColor: string;
+  rightMin?: number;
   rightMax?: number;
   rightUnit?: string;
   rightColor?: string;
   series: ChartSeries[];
   vLines?: ChartVLine[];
   peakMarkers?: ChartPeakMarker[];
+  splitRegion?: ChartSplitRegion;
   emptyMessage?: string;
 }
 
@@ -55,9 +67,11 @@ function crisp(v: number): number {
 }
 
 function fmtTick(val: number, forceDecimals?: number): string {
+  const abs = Math.abs(val);
   if (forceDecimals !== undefined) return val.toFixed(forceDecimals);
-  if (val >= 100) return Math.round(val).toString();
-  if (val >= 10) return val.toFixed(1);
+  if (abs >= 100) return Math.round(val).toString();
+  if (abs >= 10) return val.toFixed(1);
+  if (abs < 1e-9) return '0';
   return val.toFixed(2);
 }
 
@@ -124,9 +138,11 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
   ctx.fillStyle = BG_OUTER;
   ctx.fillRect(0, 0, cssW, cssH);
 
-  const hasRight = spec.rightMax !== undefined && spec.rightMax > 0;
-  const padL = 54;
-  const padR = hasRight ? 54 : 18;
+  const hasRight =
+    spec.rightMax !== undefined &&
+    (spec.rightMax > (spec.rightMin ?? 0) || (spec.rightMin ?? 0) < 0);
+  const padL = 56;
+  const padR = hasRight ? 56 : 18;
   const padT = 30;
   const padB = 28;
   const plotW = Math.max(40, Math.floor(cssW - padL - padR));
@@ -146,14 +162,27 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
 
   const xMin = spec.xMin ?? 0;
   const xSpan = Math.max(1e-6, spec.xMax - xMin);
-  const leftMax = Math.max(1e-6, spec.leftMax);
-  const rightMax = Math.max(1e-6, spec.rightMax ?? 1);
+  const leftMin = spec.leftMin ?? 0;
+  const leftMax = Math.max(leftMin + 1e-6, spec.leftMax);
+  const leftSpan = leftMax - leftMin;
+  const rightMin = spec.rightMin ?? 0;
+  const rightMax = Math.max(rightMin + 1e-6, spec.rightMax ?? 1);
+  const rightSpan = rightMax - rightMin;
 
   const toPx = (x: number) => padL + ((x - xMin) / xSpan) * plotW;
   const toPy = (y: number, axis: 'left' | 'right') => {
-    const maxV = axis === 'left' ? leftMax : rightMax;
-    return padT + plotH - Math.max(0, Math.min(1.05, y / maxV)) * plotH;
+    const minV = axis === 'left' ? leftMin : rightMin;
+    const spanV = axis === 'left' ? leftSpan : rightSpan;
+    const norm = Math.max(-0.05, Math.min(1.05, (y - minV) / spanV));
+    return padT + plotH - norm * plotH;
   };
+
+  // Optional left shaded split region (e.g., In-Bore zone in stitched Internal+External chart)
+  if (spec.splitRegion && spec.splitRegion.xEnd > xMin && spec.splitRegion.xEnd < spec.xMax) {
+    const splitPx = Math.round(toPx(spec.splitRegion.xEnd));
+    ctx.fillStyle = spec.splitRegion.fill ?? '#f2efe6';
+    ctx.fillRect(padL, padT, Math.max(0, splitPx - padL), plotH);
+  }
 
   // Perfmon / Excel 2000 crisp pixel-aligned grid (4 rows x 5 cols)
   const yDivs = 4;
@@ -173,11 +202,50 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
   }
   ctx.stroke();
 
+  // Crisp y = 0 zero-reference line when left axis spans negative & positive
+  if (leftMin < -1e-6 && leftMax > 1e-6) {
+    const zy = crisp(toPy(0, 'left'));
+    ctx.strokeStyle = '#666666';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, zy);
+    ctx.lineTo(padL + plotW, zy);
+    ctx.stroke();
+  }
+
+  // Crisp x = 0 vertical centerline when x axis spans negative & positive
+  if (xMin < -1e-6 && spec.xMax > 1e-6) {
+    const zx = crisp(toPx(0));
+    ctx.strokeStyle = '#666666';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(zx, padT);
+    ctx.lineTo(zx, padT + plotH);
+    ctx.stroke();
+  }
+
   // Clip data lines inside plot area
   ctx.save();
   ctx.beginPath();
   ctx.rect(padL, padT, plotW, plotH);
   ctx.clip();
+
+  // Split region divider & label
+  if (spec.splitRegion && spec.splitRegion.xEnd > xMin && spec.splitRegion.xEnd < spec.xMax) {
+    const splitPx = crisp(toPx(spec.splitRegion.xEnd));
+    ctx.strokeStyle = '#404040';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 2]);
+    ctx.beginPath();
+    ctx.moveTo(splitPx, padT);
+    ctx.lineTo(splitPx, padT + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.font = FONT_SM;
+    ctx.fillStyle = '#404040';
+    ctx.fillText(spec.splitRegion.label, padL + 4, padT + 12);
+  }
 
   // Optional vertical event lines (e.g. Burnout)
   if (spec.vLines) {
@@ -264,7 +332,7 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
   // Left Y axis ticks & values
   ctx.textAlign = 'right';
   for (let i = 0; i <= yDivs; i++) {
-    const val = (leftMax * (yDivs - i)) / yDivs;
+    const val = leftMin + (leftSpan * (yDivs - i)) / yDivs;
     const y = crisp(padT + (plotH * i) / yDivs);
     ctx.beginPath();
     ctx.moveTo(padL - 5, y);
@@ -283,7 +351,7 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
     ctx.font = FONT_SM;
     ctx.textAlign = 'left';
     for (let i = 0; i <= yDivs; i++) {
-      const val = (rightMax * (yDivs - i)) / yDivs;
+      const val = rightMin + (rightSpan * (yDivs - i)) / yDivs;
       const y = crisp(padT + (plotH * i) / yDivs);
       ctx.beginPath();
       ctx.moveTo(padL + plotW + 2, y);
@@ -309,7 +377,9 @@ export function drawRetroChart(canvas: HTMLCanvasElement, spec: RetroChartSpec):
     ctx.moveTo(x, padT + plotH + 2);
     ctx.lineTo(x, padT + plotH + 5);
     ctx.stroke();
-    const label = `${fmtTick(val, spec.xDecimals)} ${spec.xUnit}`;
+    const label = spec.xTickFormatter
+      ? spec.xTickFormatter(val)
+      : `${fmtTick(val, spec.xDecimals)} ${spec.xUnit}`;
     ctx.fillText(label, x, padT + plotH + 17);
   }
 

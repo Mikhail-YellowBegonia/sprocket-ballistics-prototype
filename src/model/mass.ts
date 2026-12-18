@@ -21,6 +21,10 @@ export interface MassProperties {
   flightLengthMm: number;
   flightMaxDiameterMm: number;
   flightAspectRatio: number; // L / D
+  /** Flight polar moment of inertia I_x (kg·m^2) about symmetry axis */
+  flightIxKgM2: number;
+  /** Flight transverse moment of inertia I_y (kg·m^2) about CoM */
+  flightIyKgM2: number;
   perMaterialMassKg: Record<string, number>;
   l1Diagnostics: DiagnosticMessage[];
 }
@@ -92,6 +96,8 @@ export function computeMassProperties(
   let flightMinZ = Infinity;
   let flightMaxZ = -Infinity;
   let flightMaxR = 0;
+  let flightIxMm2Kg = 0; // sum of 0.5 * dm * (r0^2 + r1^2) in kg·mm^2
+  let flightIz2Mm2Kg = 0; // sum of dm * z^2 in kg·mm^2 (for parallel axis theorem)
 
   // Determine axial integration bounds over enabled warhead layers
   let zStart = Infinity;
@@ -197,6 +203,9 @@ export function computeMassProperties(
         if (!owner.discarding) {
           flightMassKg += dMassKg;
           flightMomentZ += dMassKg * z;
+          const rSqSum = r0 * r0 + r1 * r1;
+          flightIxMm2Kg += 0.5 * dMassKg * rSqSum;
+          flightIz2Mm2Kg += dMassKg * z * z;
           if (z - dz * 0.5 < flightMinZ) flightMinZ = z - dz * 0.5;
           if (z + dz * 0.5 > flightMaxZ) flightMaxZ = z + dz * 0.5;
           if (r1 > flightMaxR) flightMaxR = r1;
@@ -277,6 +286,16 @@ export function computeMassProperties(
   const flightAspectRatio =
     flightMaxDiameterMm > 0 ? flightLengthMm / flightMaxDiameterMm : 0;
 
+  // Convert kg·mm^2 -> kg·m^2 (1e-6); parallel axis theorem for transverse I_y about CoM
+  const flightIxKgM2 = flightIxMm2Kg * 1e-6;
+  const flightIyKgM2 =
+    flightMassKg > 1e-9 && flightCoMZ !== null
+      ? Math.max(
+          flightIxKgM2 * 0.5,
+          (flightIz2Mm2Kg - flightMassKg * flightCoMZ * flightCoMZ + 0.5 * flightIxMm2Kg) * 1e-6,
+        )
+      : 0;
+
   return {
     totalMassKg,
     warheadMassKg,
@@ -290,6 +309,8 @@ export function computeMassProperties(
     flightLengthMm,
     flightMaxDiameterMm,
     flightAspectRatio,
+    flightIxKgM2,
+    flightIyKgM2,
     perMaterialMassKg,
     l1Diagnostics,
   };

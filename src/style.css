@@ -748,3 +748,29 @@ dialog.json-dialog textarea {
   background: #e6e3dc;
   border: 1px solid #b5b0a8;
 }
+
+.stab-badge {
+  margin-left: auto;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: bold;
+  border: 1px solid #404040;
+}
+
+.stab-badge.stable {
+  background: #dff0d8;
+  color: #006400;
+  border-color: #006400;
+}
+
+.stab-badge.marginal {
+  background: #fcf8e3;
+  color: #8a6d00;
+  border-color: #8a6d00;
+}
+
+.stab-badge.unstable {
+  background: #f2dede;
+  color: #a00000;
+  border-color: #a00000;
+}
