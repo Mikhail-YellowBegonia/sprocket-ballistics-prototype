@@ -10,6 +10,7 @@ import {
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { escapeHtml, formatMass } from './helpers';
+import { drawRetroChart } from './retroChart';
 
 export type SimSubTab = 'internal';
 export type CurveXAxis = 'travel' | 'time';
@@ -101,28 +102,41 @@ function renderRoundAndRiflingCanvas(
   const nGrooves = gun.grooveCount;
   const isSmoothbore = gun.twistCalibers === 0;
 
-  // Subtle bore background band
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-  ctx.fillRect(stripLeft, riflingCenterY - riflingHalfH, stripRight - stripLeft, riflingHalfH * 2);
+  // Classic Win98 / CAD recessed bore strip
+  const topWallY = Math.floor(riflingCenterY - riflingHalfH);
+  const botWallY = Math.floor(riflingCenterY + riflingHalfH);
+  const stripH = Math.max(4, botWallY - topWallY);
 
-  // Bore wall lines
-  ctx.strokeStyle = '#334e68';
-  ctx.lineWidth = 1.4;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(stripLeft, topWallY, stripRight - stripLeft, stripH);
+
+  // Double-line bore wall (crisp black inner wall + gray outer casing line)
+  ctx.strokeStyle = '#808080';
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(stripLeft, riflingCenterY - riflingHalfH);
-  ctx.lineTo(stripRight, riflingCenterY - riflingHalfH);
-  ctx.moveTo(stripLeft, riflingCenterY + riflingHalfH);
-  ctx.lineTo(stripRight, riflingCenterY + riflingHalfH);
+  ctx.moveTo(stripLeft, topWallY - 1.5);
+  ctx.lineTo(stripRight, topWallY - 1.5);
+  ctx.moveTo(stripLeft, botWallY + 2.5);
+  ctx.lineTo(stripRight, botWallY + 2.5);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(stripLeft, topWallY + 0.5);
+  ctx.lineTo(stripRight, topWallY + 0.5);
+  ctx.moveTo(stripLeft, botWallY + 0.5);
+  ctx.lineTo(stripRight, botWallY + 0.5);
   ctx.stroke();
 
   if (isSmoothbore) {
     // Limit pitch -> infinity: straight parallel horizontal lines
     ctx.save();
-    ctx.strokeStyle = 'rgba(42, 82, 118, 0.35)';
+    ctx.strokeStyle = '#808080';
     ctx.lineWidth = 1;
-    ctx.setLineDash([5, 4]);
+    ctx.setLineDash([4, 3]);
     for (let k = 0; k < nGrooves; k++) {
-      const y = riflingCenterY + riflingHalfH * Math.sin((2 * Math.PI * k) / nGrooves);
+      const y = Math.floor(riflingCenterY + riflingHalfH * Math.sin((2 * Math.PI * k) / nGrooves)) + 0.5;
       ctx.beginPath();
       ctx.moveTo(stripLeft, y);
       ctx.lineTo(stripRight, y);
@@ -136,16 +150,16 @@ function renderRoundAndRiflingCanvas(
     const omega = (2 * Math.PI) / visualPitchPx;
     const sampleStepPx = 2;
 
-    // Two passes: back-side (cos < 0) faint dashed, then front-side (cos >= 0) crisp solid
+    // Two passes: back-side (cos < 0) crisp gray dashed, then front-side (cos >= 0) Win98 navy solid
     for (const pass of ['back', 'front'] as const) {
       ctx.save();
       if (pass === 'back') {
-        ctx.strokeStyle = 'rgba(65, 95, 120, 0.32)';
+        ctx.strokeStyle = '#808890';
         ctx.lineWidth = 1;
-        ctx.setLineDash([3, 3]);
+        ctx.setLineDash([3, 2]);
       } else {
-        ctx.strokeStyle = '#1b4965';
-        ctx.lineWidth = 1.35;
+        ctx.strokeStyle = '#000080';
+        ctx.lineWidth = 1.3;
       }
 
       for (let k = 0; k < nGrooves; k++) {
@@ -176,7 +190,7 @@ function renderRoundAndRiflingCanvas(
   }
 
   // Strip caption
-  ctx.fillStyle = '#243b53';
+  ctx.fillStyle = '#000000';
   ctx.font = '11px Tahoma, sans-serif';
   const caption = isSmoothbore
     ? t(locale, 'sim_rifling_smoothbore')
@@ -185,7 +199,7 @@ function renderRoundAndRiflingCanvas(
         vis: (gun.twistCalibers / 10).toFixed(1),
         n: nGrooves,
       });
-  ctx.fillText(caption, stripLeft, Math.max(13, riflingCenterY - riflingHalfH - 6));
+  ctx.fillText(caption, stripLeft, Math.max(13, topWallY - 6));
 
   // --- 2. Complete Round (no grid, no reference lines) ---
   const toX = (z: number) => startX + (zMax - z) * scale;
@@ -194,7 +208,7 @@ function renderRoundAndRiflingCanvas(
 }
 
 /**
- * Draws the Gun Bore Pressure & Velocity vs Travel/Time curve.
+ * Draws the Gun Bore Pressure & Velocity vs Travel/Time curve using the Win98/Excel 2000 chart style.
  */
 function renderBoreCurveCanvas(
   canvas: HTMLCanvasElement,
@@ -202,47 +216,18 @@ function renderBoreCurveCanvas(
   xAxis: CurveXAxis,
   locale: Locale,
 ): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  const cssW = canvas.clientWidth || 720;
-  const cssH = canvas.clientHeight || 220;
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-  }
-
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  const padL = 52;
-  const padR = 54;
-  const padT = 24;
-  const padB = 30;
-  const plotW = Math.max(40, cssW - padL - padR);
-  const plotH = Math.max(40, cssH - padT - padB);
-
   if (!res.valid) {
-    ctx.fillStyle = '#8b1e1e';
-    ctx.font = '12px Tahoma, sans-serif';
-    ctx.fillText(t(locale, (res.errorReason ?? 'err_sim_l1_blocked') as I18nKey), padL, padT + 20);
+    drawRetroChart(canvas, {
+      xMax: 1,
+      xUnit: 'm',
+      leftMax: 100,
+      leftUnit: 'MPa',
+      leftColor: '#cc0000',
+      series: [],
+      emptyMessage: t(locale, (res.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
+    });
     return;
   }
-
-  // Plot frame & subtle horizontal ticks
-  ctx.strokeStyle = '#d8dee2';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = padT + (plotH * i) / 4;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + plotW, y);
-    ctx.stroke();
-  }
-  ctx.strokeStyle = '#666666';
-  ctx.strokeRect(padL, padT, plotW, plotH);
 
   const pts = res.boreSamples;
   if (pts.length < 2) return;
@@ -252,92 +237,59 @@ function renderBoreCurveCanvas(
   const pMax = Math.max(10, res.peakBreechPressureMPa) * 1.15;
   const vMax = Math.max(10, res.muzzleVelocityMs) * 1.15;
 
-  const toPx = (val: number) => padL + (val / xMax) * plotW;
-  const toPyP = (p: number) => padT + plotH - (p / pMax) * plotH;
-  const toPyV = (v: number) => padT + plotH - (v / vMax) * plotH;
-
-  // Burnout vertical line (if complete before muzzle)
+  const vLines = [];
   if (res.burnoutTravelM !== null) {
     const burnoutSample = pts.find((p) => p.burnFrac >= 0.999);
     const bx = burnoutSample ? getX(burnoutSample) : res.burnoutTravelM;
     if (bx > 0 && bx < xMax) {
-      const px = toPx(bx);
-      ctx.save();
-      ctx.strokeStyle = '#7c8b95';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(px, padT);
-      ctx.lineTo(px, padT + plotH);
-      ctx.stroke();
-      ctx.fillStyle = '#52606d';
-      ctx.font = '10px Tahoma, sans-serif';
-      ctx.fillText(t(locale, 'sim_burnout'), px + 3, padT + 12);
-      ctx.restore();
+      vLines.push({ x: bx, label: t(locale, 'sim_burnout'), color: '#404040' });
     }
   }
 
-  // Base pressure (dashed lighter red)
-  ctx.save();
-  ctx.strokeStyle = '#e57373';
-  ctx.lineWidth = 1.3;
-  ctx.setLineDash([4, 3]);
-  ctx.beginPath();
-  pts.forEach((p, idx) => {
-    const px = toPx(getX(p));
-    const py = toPyP(p.pBaseMPa);
-    if (idx === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
-  ctx.restore();
-
-  // Breech pressure (solid crimson)
-  ctx.strokeStyle = '#c62828';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  pts.forEach((p, idx) => {
-    const px = toPx(getX(p));
-    const py = toPyP(p.pBreechMPa);
-    if (idx === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
-
-  // Velocity (solid blue)
-  ctx.strokeStyle = '#1565c0';
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  pts.forEach((p, idx) => {
-    const px = toPx(getX(p));
-    const py = toPyV(p.vMs);
-    if (idx === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
-
-  // Peak pressure dot & label
-  const peakXVal = xAxis === 'travel' ? res.peakPressureAtM : res.peakPressureAtMs;
-  const peakPx = toPx(peakXVal);
-  const peakPy = toPyP(res.peakBreechPressureMPa);
-  ctx.fillStyle = '#c62828';
-  ctx.beginPath();
-  ctx.arc(peakPx, peakPy, 3.2, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.font = '10px Tahoma, sans-serif';
-  const peakText = `${res.peakBreechPressureMPa.toFixed(0)} MPa`;
-  ctx.fillText(peakText, Math.min(padL + plotW - 64, peakPx + 6), Math.max(padT + 11, peakPy - 4));
-
-  drawAxisLabels(ctx, padL, padT, plotW, plotH, {
-    leftMax: pMax,
-    leftUnit: 'MPa',
-    leftColor: '#c62828',
-    rightMax: vMax,
-    rightUnit: 'm/s',
-    rightColor: '#1565c0',
+  drawRetroChart(canvas, {
     xMax,
     xUnit: xAxis === 'travel' ? 'm' : 'ms',
-    legend: `${t(locale, 'sim_legend_pbreech')}  |  ${t(locale, 'sim_legend_pbase')}  |  ${t(locale, 'sim_legend_vel')}`,
+    xDecimals: 2,
+    leftMax: pMax,
+    leftUnit: 'MPa',
+    leftColor: '#cc0000',
+    rightMax: vMax,
+    rightUnit: 'm/s',
+    rightColor: '#000080',
+    series: [
+      {
+        label: t(locale, 'sim_legend_pbreech'),
+        axis: 'left',
+        color: '#cc0000',
+        lineWidth: 1.8,
+        points: pts.map((p) => ({ x: getX(p), y: p.pBreechMPa })),
+      },
+      {
+        label: t(locale, 'sim_legend_pbase'),
+        axis: 'left',
+        color: '#800000',
+        dashed: true,
+        lineWidth: 1.3,
+        points: pts.map((p) => ({ x: getX(p), y: p.pBaseMPa })),
+      },
+      {
+        label: t(locale, 'sim_legend_vel'),
+        axis: 'right',
+        color: '#000080',
+        lineWidth: 1.6,
+        points: pts.map((p) => ({ x: getX(p), y: p.vMs })),
+      },
+    ],
+    vLines,
+    peakMarkers: [
+      {
+        x: xAxis === 'travel' ? res.peakPressureAtM : res.peakPressureAtMs,
+        y: res.peakBreechPressureMPa,
+        axis: 'left',
+        label: `${res.peakBreechPressureMPa.toFixed(0)} MPa`,
+        color: '#cc0000',
+      },
+    ],
   });
 }
 
@@ -349,146 +301,41 @@ function renderRocketCurveCanvas(
   res: InternalBallisticsResult,
   locale: Locale,
 ): void {
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const dpr = window.devicePixelRatio || 1;
-  const cssW = canvas.clientWidth || 720;
-  const cssH = canvas.clientHeight || 200;
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-  }
-
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  const padL = 52;
-  const padR = 54;
-  const padT = 24;
-  const padB = 30;
-  const plotW = Math.max(40, cssW - padL - padR);
-  const plotH = Math.max(40, cssH - padT - padB);
-
   const pts = res.rocketSamples;
   if (!res.valid || pts.length < 2) return;
-
-  ctx.strokeStyle = '#d8dee2';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 4; i++) {
-    const y = padT + (plotH * i) / 4;
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(padL + plotW, y);
-    ctx.stroke();
-  }
-  ctx.strokeStyle = '#666666';
-  ctx.strokeRect(padL, padT, plotW, plotH);
 
   const xMax = Math.max(1e-4, pts[pts.length - 1].tS);
   const vMax = Math.max(10, ...pts.map((p) => p.vMs)) * 1.12;
   const aMax = Math.max(1, ...pts.map((p) => p.accelG)) * 1.15;
 
-  const toPx = (x: number) => padL + (x / xMax) * plotW;
-  const toPyV = (v: number) => padT + plotH - (v / vMax) * plotH;
-  const toPyA = (a: number) => padT + plotH - (a / aMax) * plotH;
-
-  // Velocity curve (blue)
-  ctx.strokeStyle = '#1565c0';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  pts.forEach((p, idx) => {
-    const px = toPx(p.tS);
-    const py = toPyV(p.vMs);
-    if (idx === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
-
-  // Acceleration curve (orange-red dashed)
-  ctx.save();
-  ctx.strokeStyle = '#d84315';
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([4, 3]);
-  ctx.beginPath();
-  pts.forEach((p, idx) => {
-    const px = toPx(p.tS);
-    const py = toPyA(p.accelG);
-    if (idx === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  });
-  ctx.stroke();
-  ctx.restore();
-
-  drawAxisLabels(ctx, padL, padT, plotW, plotH, {
-    leftMax: vMax,
-    leftUnit: 'm/s',
-    leftColor: '#1565c0',
-    rightMax: aMax,
-    rightUnit: 'g',
-    rightColor: '#d84315',
+  drawRetroChart(canvas, {
     xMax,
     xUnit: 's',
-    legend: `${t(locale, 'sim_legend_rocket_v')}  |  ${t(locale, 'sim_legend_rocket_a')}`,
+    xDecimals: 2,
+    leftMax: vMax,
+    leftUnit: 'm/s',
+    leftColor: '#000080',
+    rightMax: aMax,
+    rightUnit: 'g',
+    rightColor: '#008000',
+    series: [
+      {
+        label: t(locale, 'sim_legend_rocket_v'),
+        axis: 'left',
+        color: '#000080',
+        lineWidth: 1.8,
+        points: pts.map((p) => ({ x: p.tS, y: p.vMs })),
+      },
+      {
+        label: t(locale, 'sim_legend_rocket_a'),
+        axis: 'right',
+        color: '#008000',
+        dashed: true,
+        lineWidth: 1.5,
+        points: pts.map((p) => ({ x: p.tS, y: p.accelG })),
+      },
+    ],
   });
-}
-
-function drawAxisLabels(
-  ctx: CanvasRenderingContext2D,
-  padL: number,
-  padT: number,
-  plotW: number,
-  plotH: number,
-  cfg: {
-    leftMax: number;
-    leftUnit: string;
-    leftColor: string;
-    rightMax: number;
-    rightUnit: string;
-    rightColor: string;
-    xMax: number;
-    xUnit: string;
-    legend: string;
-  },
-): void {
-  ctx.font = '10px Tahoma, sans-serif';
-
-  // Left Y ticks
-  ctx.fillStyle = cfg.leftColor;
-  ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const val = (cfg.leftMax * (4 - i)) / 4;
-    const y = padT + (plotH * i) / 4 + 3;
-    ctx.fillText(val >= 100 ? val.toFixed(0) : val.toFixed(1), padL - 5, y);
-  }
-  ctx.textAlign = 'left';
-  ctx.fillText(cfg.leftUnit, 4, padT - 7);
-
-  // Right Y ticks
-  ctx.fillStyle = cfg.rightColor;
-  for (let i = 0; i <= 4; i++) {
-    const val = (cfg.rightMax * (4 - i)) / 4;
-    const y = padT + (plotH * i) / 4 + 3;
-    ctx.fillText(val >= 100 ? val.toFixed(0) : val.toFixed(1), padL + plotW + 5, y);
-  }
-  ctx.textAlign = 'right';
-  ctx.fillText(cfg.rightUnit, padL + plotW + 48, padT - 7);
-
-  // X ticks
-  ctx.fillStyle = '#333333';
-  ctx.textAlign = 'center';
-  for (let i = 0; i <= 4; i++) {
-    const val = (cfg.xMax * i) / 4;
-    const x = padL + (plotW * i) / 4;
-    ctx.fillText(`${val.toFixed(2)} ${cfg.xUnit}`, x, padT + plotH + 15);
-  }
-
-  // Top legend
-  ctx.fillStyle = '#222222';
-  ctx.textAlign = 'center';
-  ctx.fillText(cfg.legend, padL + plotW / 2, padT - 7);
-  ctx.textAlign = 'left';
 }
 
 export function renderSimulationView(container: HTMLElement, ctx: SimViewContext): void {
