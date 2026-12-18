@@ -68,9 +68,6 @@ export interface MaterialDimItem extends DimBase {
   x: number;
   y: number;
   align: 'left' | 'right' | 'center';
-  /** Optional anchor point on part for subtle leader on hover */
-  ax?: number;
-  ay?: number;
 }
 
 export type BlueprintDimension =

@@ -1,11 +1,13 @@
 import { t, type I18nKey, type Locale } from '../i18n';
 import {
+  clamp,
   computeGeometry,
   enforceShapedChargeConstraints,
   MAX_WARHEAD_LAYERS,
   toIntMm,
   toSignedIntMm,
 } from '../model/geometry';
+import { computeMassProperties } from '../model/mass';
 import {
   batchDeltaLayerDiameter,
   batchDeltaLayerStart,
@@ -38,8 +40,13 @@ import {
   type CanvasViewportMetrics,
   type LockedViewportTransform,
 } from './canvas';
-import { clamp } from '../model/geometry';
 import { hitTestDimension, type BlueprintDimension } from './dimensions';
+import {
+  buildTraitLabels,
+  escapeHtml,
+  formatMass,
+  renderMaterialOptions,
+} from './helpers';
 
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
 
@@ -90,14 +97,6 @@ export interface SelectionLabContext {
   onRequestFullRender: () => void;
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function targetLabel(design: AmmoDesign, target: SelectionTarget, tr: (k: I18nKey) => string): string {
   if (target.kind === 'layer') {
     const l = design.layers[target.index];
@@ -118,25 +117,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   lab.selection = pruneSelection(lab.selection, design.layers.length, design.propulsion.length);
 
   const renderMatOptions = (selectedId: string): string =>
-    ctx.materials
-      .map(
-        (m) =>
-          `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${escapeHtml(m.name)}</option>`,
-      )
-      .join('');
-
-  const buildTraitLabels = (): string[] => {
-    const tags: string[] = [];
-    const trt = design.traits;
-    if (design.layers.some((l) => l.enabled && l.discarding)) tags.push(tr('col_discard'));
-    if (trt.ballisticCap) tags.push(tr('trait_ballistic_cap'));
-    if (trt.apCap) tags.push(tr('trait_ap_cap'));
-    if (trt.tracer) tags.push(tr('trait_tracer'));
-    if (trt.smoke) tags.push(tr('trait_smoke'));
-    if (trt.finStabilized) tags.push(tr('trait_fin'));
-    if (trt.fuze !== 'none') tags.push(`${tr('trait_fuze')}: ${tr(`fuze_${trt.fuze}` as I18nKey)}`);
-    return tags;
-  };
+    renderMaterialOptions(ctx.materials, selectedId);
 
   // Build Inspector HTML based on selection count (0, 1, or 2+)
   const renderInspectorBody = (): string => {
@@ -475,15 +456,6 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
           <label><input id="lab-chk-grid" type="checkbox" ${ctx.showGrid ? 'checked' : ''} /> ${tr('chk_grid')}</label>
           <label><input id="lab-chk-dims" type="checkbox" ${ctx.showDimensions ? 'checked' : ''} /> ${tr('chk_dims')}</label>
           <label><input id="lab-chk-bp" type="checkbox" ${lab.showBlueprintDims ? 'checked' : ''} /> <strong>${tr('lab_blueprint_dims')}</strong></label>
-          <span class="toolbar-sep"></span>
-          <label><input id="lab-chk-hitbox" type="checkbox" ${lab.showHitboxDebug ? 'checked' : ''} /> ${tr('lab_hitbox_debug')}</label>
-          <label>${tr('lab_inflate')}
-            <select id="lab-sel-inflate">
-              <option value="0" ${lab.hitboxInflatePx === 0 ? 'selected' : ''}>0 px</option>
-              <option value="4" ${lab.hitboxInflatePx === 4 ? 'selected' : ''}>4 px</option>
-              <option value="8" ${lab.hitboxInflatePx === 8 ? 'selected' : ''}>8 px</option>
-            </select>
-          </label>
           <span class="lab-hint">${tr('lab_hint')}</span>
         </div>
         <div class="cad-canvas-wrap">
@@ -573,7 +545,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       if (!st) return;
       if (field === 'length') st.length = toIntMm(value, 1);
       else if (field === 'diameter') st.diameter = toIntMm(value, 1);
-      else if (field === 'burnTime') st.burnTime = Number(Math.max(0, value).toFixed(2));
+      else if (field === 'burnTime') st.burnTime = Number(Math.max(0.01, value).toFixed(2));
       else if (field === 'seatingDepth') design.seatingDepth = toIntMm(value, 0);
     }
   };
@@ -694,10 +666,13 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   };
 
   const refreshCanvasAndStatus = (): void => {
+    const matMap = getMaterialMap();
     const geom = computeGeometry(design);
+    const mass = computeMassProperties(design, geom, matMap);
+    const allDiagnostics = [...geom.diagnostics, ...mass.l1Diagnostics];
     const canvas = container.querySelector<HTMLCanvasElement>('#lab-canvas');
     if (canvas) {
-      lastMetrics = renderAmmoCanvas(canvas, design, geom, getMaterialMap(), {
+      lastMetrics = renderAmmoCanvas(canvas, design, geom, matMap, {
         zoom: ctx.zoom,
         panX: lab.panX,
         panY: lab.panY,
@@ -707,7 +682,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         showBlueprintDimensions: lab.showBlueprintDims,
         hoverDimId,
         activeDimId,
-        traitLabels: buildTraitLabels(),
+        traitLabels: buildTraitLabels(design, ctx.locale),
         datumLabel: tr('canvas_datum'),
         tipLabel: tr('canvas_tip'),
         breechLabel: tr('canvas_breech'),
@@ -716,27 +691,35 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         showHitboxDebug: lab.showHitboxDebug,
         hitboxInflatePx: lab.hitboxInflatePx,
         pickBuffer: ctx.pickBuffer,
+        comZ: mass.flightCoMZ,
       });
     }
 
     // Update Overview summary/diagnostics if visible (0 selected)
     const sumBox = container.querySelector<HTMLElement>('#lab-summary-box');
     if (sumBox) {
+      const heText =
+        mass.explosiveMassKg > 0
+          ? `${formatMass(mass.explosiveMassKg)} (${formatMass(mass.tntEquivalentKg)})`
+          : '—';
       sumBox.innerHTML = `
         <div class="insp-row"><span>${tr('sum_total_l')}</span><strong>${geom.summary.totalLength} mm</strong></div>
-        <div class="insp-row"><span>${tr('sum_warhead_l')}</span><strong>${geom.summary.warheadLength} mm</strong></div>
-        <div class="insp-row"><span>${tr('sum_prop_l')}</span><strong>${geom.summary.propulsionLength} mm</strong></div>
-        <div class="insp-row"><span>${tr('sum_wh_d')}</span><strong>${geom.summary.warheadMaxDiameter} mm</strong></div>
-        <div class="insp-row"><span>${tr('sum_case_d')}</span><strong>${geom.summary.propulsionMaxDiameter} mm</strong></div>
+        <div class="insp-row"><span>${tr('sum_wh_d')} / ${tr('sum_case_d')}</span><strong>${geom.summary.warheadMaxDiameter} / ${geom.summary.propulsionMaxDiameter} mm</strong></div>
+        <div class="insp-row"><span>${tr('sum_total_m')}</span><strong>${formatMass(mass.totalMassKg)}</strong></div>
+        <div class="insp-row"><span>${tr('sum_flight_m')}</span><strong>${formatMass(mass.flightMassKg)}</strong></div>
+        <div class="insp-row"><span>${tr('sum_prop_m')}</span><strong>${formatMass(mass.propulsionMassKg)}</strong></div>
+        <div class="insp-row"><span>${tr('sum_he_m')}</span><strong>${heText}</strong></div>
+        <div class="insp-row"><span>${tr('sum_com')}</span><strong>${mass.flightCoMZ !== null ? `${mass.flightCoMZ.toFixed(1)} mm` : '—'}</strong></div>
+        <div class="insp-row"><span>${tr('sum_ld')}</span><strong>${mass.flightAspectRatio > 0 ? mass.flightAspectRatio.toFixed(2) : '—'}</strong></div>
       `;
     }
 
     const diagBox = container.querySelector<HTMLElement>('#lab-diag-box');
     if (diagBox) {
-      if (geom.diagnostics.length === 0) {
+      if (allDiagnostics.length === 0) {
         diagBox.innerHTML = `<div class="diag-ok">${tr('diag_ok')}</div>`;
       } else {
-        diagBox.innerHTML = `<ul class="diag-list">${geom.diagnostics
+        diagBox.innerHTML = `<ul class="diag-list">${allDiagnostics
           .map(
             (d) =>
               `<li class="${d.severity === 'error' ? 'diag-error' : 'diag-warning'}">${escapeHtml(tr(d.code as I18nKey, d.params))}</li>`,
@@ -756,8 +739,8 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
         : lab.hover
           ? targetLabel(design, lab.hover, tr)
           : tr('lab_status_none');
-      const errCount = geom.diagnostics.filter((d) => d.severity === 'error').length;
-      const warnCount = geom.diagnostics.filter((d) => d.severity === 'warning').length;
+      const errCount = allDiagnostics.filter((d) => d.severity === 'error').length;
+      const warnCount = allDiagnostics.filter((d) => d.severity === 'warning').length;
       const diagBadge =
         errCount > 0
           ? `<span class="diag-error">${errCount} Err</span>`
@@ -767,6 +750,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
       statusBar.innerHTML = `
         <span class="status-cell mono">${coordStr}</span>
         <span class="status-cell hover-cell">${tr('lab_status_hover')}: <strong>${escapeHtml(hoverStr)}</strong></span>
+        <span class="status-cell">${tr('sum_flight_m')}: <strong>${formatMass(mass.flightMassKg)}</strong></span>
         <span class="status-cell">${tr('lab_status_sel')}: <strong>${lab.selection.items.length}</strong></span>
         <span class="status-cell">${diagBadge}</span>
       `;
@@ -815,14 +799,6 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
   });
   container.querySelector<HTMLInputElement>('#lab-chk-bp')?.addEventListener('change', (e) => {
     lab.showBlueprintDims = (e.target as HTMLInputElement).checked;
-    refreshCanvasAndStatus();
-  });
-  container.querySelector<HTMLInputElement>('#lab-chk-hitbox')?.addEventListener('change', (e) => {
-    lab.showHitboxDebug = (e.target as HTMLInputElement).checked;
-    refreshCanvasAndStatus();
-  });
-  container.querySelector<HTMLSelectElement>('#lab-sel-inflate')?.addEventListener('change', (e) => {
-    lab.hitboxInflatePx = Number((e.target as HTMLSelectElement).value) || 0;
     refreshCanvasAndStatus();
   });
 

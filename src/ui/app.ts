@@ -27,7 +27,14 @@ import {
   type SelectionLabState,
 } from './selectionLab';
 import { DesignHistory } from '../model/history';
+import { computeMassProperties } from '../model/mass';
 import { emptySelection } from '../model/selection';
+import {
+  buildTraitLabels,
+  escapeHtml,
+  formatMass,
+  renderMaterialOptions as renderMatOpts,
+} from './helpers';
 
 const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots', 'void'];
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
@@ -54,14 +61,6 @@ function nextRoundId(): string {
   return `round_${uidCounter}`;
 }
 
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function normalizeImportedDesign(
   raw: unknown,
   materials: Material[],
@@ -82,12 +81,12 @@ function normalizeImportedDesign(
         const clean: Material = {
           id: m.id,
           name: String(m.name ?? m.id),
-          density: Number(m.density) || 0,
-          strength: Number(m.strength) || 0,
-          ductility: Number(m.ductility) || 0,
-          tntEquivalent: Number(m.tntEquivalent) || 0,
-          detonationVelocity: Number(m.detonationVelocity) || 0,
-          insensitivity: Number(m.insensitivity) || 1,
+          density: Math.max(0, Number(m.density) || 0),
+          strength: Math.max(0, Number(m.strength) || 0),
+          ductility: Math.max(0, Number(m.ductility) || 0),
+          tntEquivalent: Math.max(0, Number(m.tntEquivalent) || 0),
+          detonationVelocity: Math.max(0, Number(m.detonationVelocity) || 0),
+          insensitivity: Math.max(0, Number(m.insensitivity) || 1),
           color: typeof m.color === 'string' ? m.color : '#888888',
           hatch: HATCH_OPTIONS.includes(m.hatch) ? m.hatch : 'solid',
         };
@@ -251,26 +250,13 @@ export function mountApp(root: HTMLElement): void {
     return map;
   }
 
-  function buildTraitLabels(design: AmmoDesign): string[] {
-    const tags: string[] = [];
-    const trt = design.traits;
-    if (design.layers.some((l) => l.enabled && l.discarding)) tags.push(tr('col_discard'));
-    if (trt.ballisticCap) tags.push(tr('trait_ballistic_cap'));
-    if (trt.apCap) tags.push(tr('trait_ap_cap'));
-    if (trt.tracer) tags.push(tr('trait_tracer'));
-    if (trt.smoke) tags.push(tr('trait_smoke'));
-    if (trt.finStabilized) tags.push(tr('trait_fin'));
-    if (trt.fuze !== 'none') {
-      tags.push(`${tr('trait_fuze')}: ${tr(`fuze_${trt.fuze}` as I18nKey)}`);
-    }
-    return tags;
-  }
-
   /** Fast path: updates main canvas, summary, diagnostics, and belt preview without rebuilding inputs. */
   function refreshPreviewOnly(): void {
     const design = getActiveDesign();
     const matMap = getMaterialMap();
     const geom = computeGeometry(design);
+    const mass = computeMassProperties(design, geom, matMap);
+    const allDiagnostics = [...geom.diagnostics, ...mass.l1Diagnostics];
 
     const canvas = root.querySelector<HTMLCanvasElement>('#ammo-canvas');
     if (canvas) {
@@ -278,10 +264,11 @@ export function mountApp(root: HTMLElement): void {
         zoom: state.zoom,
         showGrid: state.showGrid,
         showDimensions: state.showDimensions,
-        traitLabels: buildTraitLabels(design),
+        traitLabels: buildTraitLabels(design, state.locale),
         datumLabel: tr('canvas_datum'),
         tipLabel: tr('canvas_tip'),
         breechLabel: tr('canvas_breech'),
+        comZ: mass.flightCoMZ,
       });
     }
 
@@ -292,6 +279,10 @@ export function mountApp(root: HTMLElement): void {
         cased && cased.shoulderAngleDeg && cased.shoulderAngleDeg > 0
           ? `${cased.shoulderAngleDeg.toFixed(1)}°`
           : '—';
+      const heText =
+        mass.explosiveMassKg > 0
+          ? `${formatMass(mass.explosiveMassKg)} (${formatMass(mass.tntEquivalentKg)})`
+          : '—';
       summaryEl.innerHTML = `
         <div class="summary-item"><span>${tr('sum_total_l')}</span><span class="summary-val">${geom.summary.totalLength} mm</span></div>
         <div class="summary-item"><span>${tr('sum_warhead_l')}</span><span class="summary-val">${geom.summary.warheadLength} mm</span></div>
@@ -299,15 +290,21 @@ export function mountApp(root: HTMLElement): void {
         <div class="summary-item"><span>${tr('sum_wh_d')}</span><span class="summary-val">${geom.summary.warheadMaxDiameter} mm</span></div>
         <div class="summary-item"><span>${tr('sum_case_d')}</span><span class="summary-val">${geom.summary.propulsionMaxDiameter} mm</span></div>
         <div class="summary-item"><span>${tr('sum_shoulder')}</span><span class="summary-val">${shoulderStr}</span></div>
+        <div class="summary-item"><span>${tr('sum_total_m')}</span><span class="summary-val">${formatMass(mass.totalMassKg)}</span></div>
+        <div class="summary-item"><span>${tr('sum_flight_m')}</span><span class="summary-val">${formatMass(mass.flightMassKg)}</span></div>
+        <div class="summary-item"><span>${tr('sum_prop_m')}</span><span class="summary-val">${formatMass(mass.propulsionMassKg)}</span></div>
+        <div class="summary-item"><span>${tr('sum_he_m')}</span><span class="summary-val">${heText}</span></div>
+        <div class="summary-item"><span>${tr('sum_com')}</span><span class="summary-val">${mass.flightCoMZ !== null ? `${mass.flightCoMZ.toFixed(1)} mm` : '—'}</span></div>
+        <div class="summary-item"><span>${tr('sum_ld')}</span><span class="summary-val">${mass.flightAspectRatio > 0 ? mass.flightAspectRatio.toFixed(2) : '—'}</span></div>
       `;
     }
 
     const diagEl = root.querySelector<HTMLElement>('#diag-box');
     if (diagEl) {
-      if (geom.diagnostics.length === 0) {
+      if (allDiagnostics.length === 0) {
         diagEl.innerHTML = `<div class="diag-ok">${tr('diag_ok')}</div>`;
       } else {
-        const items = geom.diagnostics
+        const items = allDiagnostics
           .map((d) => {
             const cls = d.severity === 'error' ? 'diag-error' : 'diag-warning';
             return `<li class="${cls}">${escapeHtml(tr(d.code as I18nKey, d.params))}</li>`;
@@ -357,12 +354,7 @@ export function mountApp(root: HTMLElement): void {
   }
 
   function renderMaterialOptions(selectedId: string): string {
-    return state.materials
-      .map(
-        (m) =>
-          `<option value="${escapeHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${escapeHtml(m.name)}</option>`,
-      )
-      .join('');
+    return renderMatOpts(state.materials, selectedId);
   }
 
   function renderLayerRow(layer: WarheadLayer, idx: number, total: number): string {
@@ -1157,7 +1149,7 @@ export function mountApp(root: HTMLElement): void {
 
     if (field === 'diameter') stage.diameter = toIntMm(Number(target.value), 1);
     else if (field === 'length') stage.length = toIntMm(Number(target.value), 1);
-    else if (field === 'burnTime') stage.burnTime = Number(target.value);
+    else if (field === 'burnTime') stage.burnTime = Math.max(0.01, Number(target.value) || 0.01);
     refreshPreviewOnly();
   }
 
@@ -1222,7 +1214,8 @@ export function mountApp(root: HTMLElement): void {
     } else if (field === 'hatch') {
       mat.hatch = target.value as HatchPattern;
     } else {
-      (mat as unknown as Record<string, number>)[field] = Number(target.value);
+      const val = Number(target.value);
+      (mat as unknown as Record<string, number>)[field] = Number.isFinite(val) ? Math.max(0, val) : 0;
     }
     refreshPreviewOnly();
   }

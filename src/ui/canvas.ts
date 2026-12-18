@@ -42,6 +42,8 @@ export interface RenderOptions {
   showHitboxDebug?: boolean;
   hitboxInflatePx?: number;
   pickBuffer?: AmmoPickBuffer;
+  /** Optional flight Center of Mass z-coordinate (mm) to draw classic ⊕ CoM marker */
+  comZ?: number | null;
 }
 
 export interface CanvasViewportMetrics {
@@ -744,6 +746,42 @@ export function renderAmmoCanvas(
   ctx.lineTo(datumX, cssH - padBottom + 16);
   ctx.stroke();
   ctx.restore();
+
+  // Classic aerospace/drafting CoM marker (alternating-quadrant circle ⊕)
+  if (opts.comZ !== undefined && opts.comZ !== null && Number.isFinite(opts.comZ)) {
+    const cx = toX(opts.comZ);
+    const cy = toY(0);
+    const rad = 5.5;
+    ctx.save();
+    // White circle base
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    // Two alternating dark quadrants
+    ctx.fillStyle = '#144c8a';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, rad, -Math.PI / 2, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, rad, Math.PI / 2, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+    // Outer ring & crosshair ticks
+    ctx.strokeStyle = '#144c8a';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.moveTo(cx - rad - 3, cy);
+    ctx.lineTo(cx + rad + 3, cy);
+    ctx.moveTo(cx, cy - rad - 3);
+    ctx.lineTo(cx, cy + rad + 3);
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // Phase A/B: Single-selection Blueprint Dimensions
   const showBlueprint =
