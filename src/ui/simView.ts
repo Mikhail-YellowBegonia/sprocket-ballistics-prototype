@@ -194,9 +194,9 @@ function renderRoundAndRiflingCanvas(
 }
 
 /**
- * Draws the Pressure & Velocity vs Travel/Time curve (or Rocket v(t) & a(t) for pure rocket).
+ * Draws the Gun Bore Pressure & Velocity vs Travel/Time curve.
  */
-function renderBallisticsCurveCanvas(
+function renderBoreCurveCanvas(
   canvas: HTMLCanvasElement,
   res: InternalBallisticsResult,
   xAxis: CurveXAxis,
@@ -244,60 +244,6 @@ function renderBallisticsCurveCanvas(
   ctx.strokeStyle = '#666666';
   ctx.strokeRect(padL, padT, plotW, plotH);
 
-  // Pure rocket mode: plot Rocket Velocity (m/s) and Acceleration (g) vs Time (s)
-  if (res.mode === 'pure_rocket') {
-    const pts = res.rocketSamples;
-    if (pts.length < 2) return;
-    const xMax = Math.max(1e-4, pts[pts.length - 1].tS);
-    const vMax = Math.max(10, ...pts.map((p) => p.vMs)) * 1.1;
-    const aMax = Math.max(1, ...pts.map((p) => p.accelG)) * 1.15;
-
-    const toPx = (x: number) => padL + (x / xMax) * plotW;
-    const toPyV = (v: number) => padT + plotH - (v / vMax) * plotH;
-    const toPyA = (a: number) => padT + plotH - (a / aMax) * plotH;
-
-    // Velocity curve (blue)
-    ctx.strokeStyle = '#1565c0';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    pts.forEach((p, idx) => {
-      const px = toPx(p.tS);
-      const py = toPyV(p.vMs);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
-
-    // Acceleration curve (orange-red dashed)
-    ctx.save();
-    ctx.strokeStyle = '#d84315';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    pts.forEach((p, idx) => {
-      const px = toPx(p.tS);
-      const py = toPyA(p.accelG);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
-    ctx.restore();
-
-    drawAxisLabels(ctx, padL, padT, plotW, plotH, {
-      leftMax: vMax,
-      leftUnit: 'm/s',
-      leftColor: '#1565c0',
-      rightMax: aMax,
-      rightUnit: 'g',
-      rightColor: '#d84315',
-      xMax,
-      xUnit: 's',
-      legend: `${t(locale, 'sim_legend_rocket_v')}  |  ${t(locale, 'sim_legend_rocket_a')}`,
-    });
-    return;
-  }
-
-  // Gun / Hybrid mode: plot Breech Pressure, Base Pressure (MPa) & Velocity (m/s)
   const pts = res.boreSamples;
   if (pts.length < 2) return;
 
@@ -392,6 +338,99 @@ function renderBallisticsCurveCanvas(
     xMax,
     xUnit: xAxis === 'travel' ? 'm' : 'ms',
     legend: `${t(locale, 'sim_legend_pbreech')}  |  ${t(locale, 'sim_legend_pbase')}  |  ${t(locale, 'sim_legend_vel')}`,
+  });
+}
+
+/**
+ * Draws the Rocket Boost Velocity (m/s) & Acceleration (g) vs Time (s) curve.
+ */
+function renderRocketCurveCanvas(
+  canvas: HTMLCanvasElement,
+  res: InternalBallisticsResult,
+  locale: Locale,
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 720;
+  const cssH = canvas.clientHeight || 200;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padL = 52;
+  const padR = 54;
+  const padT = 24;
+  const padB = 30;
+  const plotW = Math.max(40, cssW - padL - padR);
+  const plotH = Math.max(40, cssH - padT - padB);
+
+  const pts = res.rocketSamples;
+  if (!res.valid || pts.length < 2) return;
+
+  ctx.strokeStyle = '#d8dee2';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + (plotH * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(padL + plotW, y);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#666666';
+  ctx.strokeRect(padL, padT, plotW, plotH);
+
+  const xMax = Math.max(1e-4, pts[pts.length - 1].tS);
+  const vMax = Math.max(10, ...pts.map((p) => p.vMs)) * 1.12;
+  const aMax = Math.max(1, ...pts.map((p) => p.accelG)) * 1.15;
+
+  const toPx = (x: number) => padL + (x / xMax) * plotW;
+  const toPyV = (v: number) => padT + plotH - (v / vMax) * plotH;
+  const toPyA = (a: number) => padT + plotH - (a / aMax) * plotH;
+
+  // Velocity curve (blue)
+  ctx.strokeStyle = '#1565c0';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  pts.forEach((p, idx) => {
+    const px = toPx(p.tS);
+    const py = toPyV(p.vMs);
+    if (idx === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+
+  // Acceleration curve (orange-red dashed)
+  ctx.save();
+  ctx.strokeStyle = '#d84315';
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  pts.forEach((p, idx) => {
+    const px = toPx(p.tS);
+    const py = toPyA(p.accelG);
+    if (idx === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  ctx.restore();
+
+  drawAxisLabels(ctx, padL, padT, plotW, plotH, {
+    leftMax: vMax,
+    leftUnit: 'm/s',
+    leftColor: '#1565c0',
+    rightMax: aMax,
+    rightUnit: 'g',
+    rightColor: '#d84315',
+    xMax,
+    xUnit: 's',
+    legend: `${t(locale, 'sim_legend_rocket_v')}  |  ${t(locale, 'sim_legend_rocket_a')}`,
   });
 }
 
@@ -493,11 +532,6 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
                   <span id="sim-twist-hint" class="sim-hint-val">${gun.twistCalibers === 0 ? tr('sim_smoothbore_tag') : `1:${gun.twistCalibers}d`}</span>
                 </span>
               </label>
-              <label>${tr('sim_grooves')}
-                <span class="sim-input-unit">
-                  <input id="sim-grooves" type="number" step="1" min="2" max="12" value="${gun.grooveCount}" ${gun.twistCalibers === 0 ? 'disabled' : ''} />
-                </span>
-              </label>
             </div>
             <div class="sim-note">${tr('sim_ib_assumptions')}</div>
           </fieldset>
@@ -521,7 +555,7 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
             </div>
           </fieldset>
 
-          <fieldset>
+          <fieldset id="sim-bore-curve-fs">
             <legend>${tr('sim_sec_curve')}</legend>
             <div class="row" id="sim-curve-toolbar">
               <span>${tr('sim_xaxis')}:</span>
@@ -530,6 +564,13 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
             </div>
             <div class="canvas-frame">
               <canvas id="sim-curve-canvas" style="height: 220px;"></canvas>
+            </div>
+          </fieldset>
+
+          <fieldset id="sim-rocket-curve-fs" style="display: none;">
+            <legend>${tr('sim_sec_rocket_curve')}</legend>
+            <div class="canvas-frame">
+              <canvas id="sim-rocket-curve-canvas" style="height: 200px;"></canvas>
             </div>
           </fieldset>
         </div>
@@ -551,10 +592,6 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       twistHintEl.textContent = curGun.twistCalibers === 0
         ? tr('sim_smoothbore_tag')
         : `1:${curGun.twistCalibers}d`;
-    }
-    const groovesInp = container.querySelector<HTMLInputElement>('#sim-grooves');
-    if (groovesInp) {
-      groovesInp.disabled = curGun.twistCalibers === 0;
     }
 
     const metricsEl = container.querySelector<HTMLElement>('#sim-metrics-grid');
@@ -648,10 +685,12 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       }
     }
 
-    const curveToolbar = container.querySelector<HTMLElement>('#sim-curve-toolbar');
-    if (curveToolbar) {
-      curveToolbar.style.display = res.mode === 'pure_rocket' ? 'none' : '';
-    }
+    const boreCurveFs = container.querySelector<HTMLElement>('#sim-bore-curve-fs');
+    const rocketCurveFs = container.querySelector<HTMLElement>('#sim-rocket-curve-fs');
+    const showBoreCurve = !res.valid || res.mode !== 'pure_rocket';
+    const showRocketCurve = res.valid && res.rocketSamples.length >= 2;
+    if (boreCurveFs) boreCurveFs.style.display = showBoreCurve ? '' : 'none';
+    if (rocketCurveFs) rocketCurveFs.style.display = showRocketCurve ? '' : 'none';
 
     const roundCanvas = container.querySelector<HTMLCanvasElement>('#sim-round-canvas');
     if (roundCanvas) {
@@ -659,8 +698,13 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
     }
 
     const curveCanvas = container.querySelector<HTMLCanvasElement>('#sim-curve-canvas');
-    if (curveCanvas) {
-      renderBallisticsCurveCanvas(curveCanvas, res, ctx.sim.curveXAxis, ctx.locale);
+    if (curveCanvas && showBoreCurve) {
+      renderBoreCurveCanvas(curveCanvas, res, ctx.sim.curveXAxis, ctx.locale);
+    }
+
+    const rocketCurveCanvas = container.querySelector<HTMLCanvasElement>('#sim-rocket-curve-canvas');
+    if (rocketCurveCanvas && showRocketCurve) {
+      renderRocketCurveCanvas(rocketCurveCanvas, res, ctx.locale);
     }
   }
 
@@ -690,20 +734,6 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
   twistInp?.addEventListener('change', () => {
     ctx.sim.gun = clampGunConfig(ctx.sim.gun);
     twistInp.value = String(ctx.sim.gun.twistCalibers);
-    updateSimOutputs();
-  });
-
-  const groovesInp = container.querySelector<HTMLInputElement>('#sim-grooves');
-  groovesInp?.addEventListener('input', () => {
-    const val = parseInt(groovesInp.value, 10);
-    if (Number.isFinite(val)) {
-      ctx.sim.gun.grooveCount = Math.max(2, Math.min(12, val));
-      updateSimOutputs();
-    }
-  });
-  groovesInp?.addEventListener('change', () => {
-    ctx.sim.gun = clampGunConfig(ctx.sim.gun);
-    groovesInp.value = String(ctx.sim.gun.grooveCount);
     updateSimOutputs();
   });
 
