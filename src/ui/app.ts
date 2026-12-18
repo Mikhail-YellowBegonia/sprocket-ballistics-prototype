@@ -26,6 +26,7 @@ import {
   renderSelectionLab,
   type SelectionLabState,
 } from './selectionLab';
+import { createSimViewState, renderSimulationView, type SimViewState } from './simView';
 import { DesignHistory } from '../model/history';
 import { computeMassProperties } from '../model/mass';
 import { emptySelection } from '../model/selection';
@@ -39,7 +40,7 @@ import {
 const HATCH_OPTIONS: HatchPattern[] = ['solid', 'diagonal', 'cross', 'dots', 'void'];
 const FUZE_OPTIONS: FuzeType[] = ['none', 'impact', 'base_delay', 'timed', 'proximity'];
 
-type AppMode = 'form' | 'lab';
+type AppMode = 'form' | 'lab' | 'sim';
 
 interface AppState {
   locale: Locale;
@@ -53,6 +54,7 @@ interface AppState {
   showDimensions: boolean;
   statusMessage: string;
   lab: SelectionLabState;
+  sim: SimViewState;
 }
 
 let uidCounter = 100;
@@ -234,6 +236,7 @@ export function mountApp(root: HTMLElement): void {
     showDimensions: true,
     statusMessage: '',
     lab: createSelectionLabState(),
+    sim: createSimViewState(),
   };
 
   function getActiveDesign(): AmmoDesign {
@@ -426,6 +429,7 @@ export function mountApp(root: HTMLElement): void {
         <div class="mode-tabs">
           <button id="btn-mode-form" class="mode-tab ${state.mode === 'form' ? 'active' : ''}">${tr('mode_form')}</button>
           <button id="btn-mode-lab" class="mode-tab ${state.mode === 'lab' ? 'active' : ''}">${tr('mode_lab')}</button>
+          <button id="btn-mode-sim" class="mode-tab ${state.mode === 'sim' ? 'active' : ''}">${tr('mode_sim')}</button>
         </div>
         <span class="spacer"></span>
         <button id="btn-lang" class="small-btn">${tr('btn_lang')}</button>
@@ -462,7 +466,9 @@ export function mountApp(root: HTMLElement): void {
       ${
         state.mode === 'lab'
           ? `<div id="lab-root"></div>`
-          : `<div class="workspace">
+          : state.mode === 'sim'
+            ? `<div id="sim-root"></div>`
+            : `<div class="workspace">
         <div class="col-left">
           <fieldset>
             <legend>${tr('sec_general')}</legend>
@@ -737,6 +743,17 @@ export function mountApp(root: HTMLElement): void {
           onRequestFullRender: () => renderFull(),
         });
       }
+    } else if (state.mode === 'sim') {
+      labHandle = null;
+      const simRoot = root.querySelector<HTMLElement>('#sim-root');
+      if (simRoot) {
+        renderSimulationView(simRoot, {
+          locale: state.locale,
+          design: getActiveDesign(),
+          materials: state.materials,
+          sim: state.sim,
+        });
+      }
     } else {
       labHandle = null;
       refreshPreviewOnly();
@@ -755,6 +772,12 @@ export function mountApp(root: HTMLElement): void {
     root.querySelector('#btn-mode-lab')?.addEventListener('click', () => {
       if (state.mode === 'lab') return;
       state.mode = 'lab';
+      renderFull();
+    });
+
+    root.querySelector('#btn-mode-sim')?.addEventListener('click', () => {
+      if (state.mode === 'sim') return;
+      state.mode = 'sim';
       renderFull();
     });
 

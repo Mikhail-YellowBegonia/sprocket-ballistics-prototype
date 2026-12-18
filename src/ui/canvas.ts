@@ -427,7 +427,7 @@ function chooseGridStep(scale: number): number {
   return 500;
 }
 
-function drawRoundAt(
+export function drawRoundAt(
   ctx: CanvasRenderingContext2D,
   geom: ComputedGeometry,
   materialMap: Map<string, Material>,

@@ -666,3 +666,85 @@ dialog.json-dialog textarea {
   border: 1px solid #222222;
   flex-shrink: 0;
 }
+
+/* --- Simulation View --- */
+.sim-shell {
+  padding: 6px 8px 10px;
+}
+
+.sim-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid #808080;
+  padding-bottom: 6px;
+}
+
+.sim-subtab {
+  font-size: 11px;
+  padding: 2px 9px;
+}
+
+.sim-subtab.active {
+  background: #ffffff;
+  font-weight: bold;
+  border-top: 1px solid #404040;
+  border-left: 1px solid #404040;
+  border-right: 1px solid #ffffff;
+  border-bottom: 1px solid #ffffff;
+}
+
+.sim-workspace {
+  display: grid;
+  grid-template-columns: minmax(340px, 0.95fr) minmax(460px, 1.35fr);
+  gap: 8px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .sim-workspace {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sim-col-left,
+.sim-col-right {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sim-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sim-form-grid label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sim-input-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sim-hint-val {
+  font-size: 11px;
+  color: #444444;
+  min-width: 70px;
+}
+
+.sim-note {
+  margin-top: 8px;
+  padding: 4px 6px;
+  font-size: 11px;
+  color: #444444;
+  background: #e6e3dc;
+  border: 1px solid #b5b0a8;
+}
