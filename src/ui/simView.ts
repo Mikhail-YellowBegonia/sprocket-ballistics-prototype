@@ -19,13 +19,11 @@ import { escapeHtml, formatMass } from './helpers';
 import { drawRetroChart, type ChartSeries } from './retroChart';
 
 export type SimSubTab = 'ballistics';
-export type StabilityPlotMode = 'potential' | 'moment';
 
 export interface SimViewState {
   subTab: SimSubTab;
   gun: GunConfig;
   ext: ExternalConfig;
-  stabilityPlot: StabilityPlotMode;
 }
 
 export function createSimViewState(): SimViewState {
@@ -39,7 +37,6 @@ export function createSimViewState(): SimViewState {
     ext: {
       maxRangeM: 2000,
     },
-    stabilityPlot: 'potential',
   };
 }
 
@@ -480,78 +477,168 @@ function renderStitchedVelocityChart(
 }
 
 /**
- * Chart 2: Unified Stability Chart (Pure Aero vs Net Aero+Spin) over AoA -15°..+15°.
+ * Compact 1D Win98-style Stability Gauge Bar:
+ * Maps stability index onto [Unstable | Marginal | Stable] with two needles:
+ * - Hollow gray marker (bottom): Aero Only (bare hull)
+ * - Solid dark marker (top): Net (Aero + Spin)
  */
-function renderStabilityChart(
+function renderStabilityGaugeCanvas(
   canvas: HTMLCanvasElement,
   ext: ExternalBallisticsResult,
-  mode: StabilityPlotMode,
   locale: Locale,
 ): void {
-  if (!ext.valid || ext.stabilityCurve.length < 2) {
-    drawRetroChart(canvas, {
-      xMin: -15,
-      xMax: 15,
-      xUnit: '°',
-      leftMin: -10,
-      leftMax: 10,
-      leftUnit: mode === 'potential' ? 'J' : 'N·m',
-      leftColor: '#000080',
-      series: [],
-      emptyMessage: t(locale, (ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey),
-    });
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 340;
+  const cssH = canvas.clientHeight || 58;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#d4d0c8';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padX = 12;
+  const barY = 20;
+  const barH = 16;
+  const barW = Math.max(60, cssW - padX * 2);
+
+  if (!ext.valid) {
+    ctx.fillStyle = '#800000';
+    ctx.font = '11px Tahoma, sans-serif';
+    ctx.fillText(t(locale, (ext.errorReason ?? 'err_sim_l1_blocked') as I18nKey), padX, barY + 12);
     return;
   }
 
-  const aeroPts = ext.stabilityCurve.map((p) => ({
-    x: p.aoaDeg,
-    y: mode === 'potential' ? p.uAeroJ : p.mAeroNm,
-  }));
-  const netPts = ext.stabilityCurve.map((p) => ({
-    x: p.aoaDeg,
-    y: mode === 'potential' ? p.uNetJ : p.mNetNm,
-  }));
+  // Normalized gauge scale in [0, 1]:
+  // 0.00..0.40 = Unstable (red), 0.40..0.55 = Marginal (yellow), 0.55..1.00 = Stable (green)
+  const xUnstabEnd = padX + barW * 0.4;
+  const xMargEnd = padX + barW * 0.55;
 
-  const allY = [...aeroPts.map((p) => p.y), ...netPts.map((p) => p.y)];
-  const rawMin = Math.min(0, ...allY);
-  const rawMax = Math.max(0, ...allY);
-  const absMax = Math.max(1, Math.abs(rawMin), Math.abs(rawMax)) * 1.15;
-  const leftMin = rawMin < -1e-4 ? -absMax : 0;
-  const leftMax = rawMax > 1e-4 ? absMax : 0;
+  ctx.fillStyle = '#e8b4b4';
+  ctx.fillRect(padX, barY, xUnstabEnd - padX, barH);
+  ctx.fillStyle = '#f5e6a8';
+  ctx.fillRect(xUnstabEnd, barY, xMargEnd - xUnstabEnd, barH);
+  ctx.fillStyle = '#b7dfb7';
+  ctx.fillRect(xMargEnd, barY, padX + barW - xMargEnd, barH);
+
+  // Zone divider ticks
+  ctx.strokeStyle = '#606060';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(Math.floor(xUnstabEnd) + 0.5, barY);
+  ctx.lineTo(Math.floor(xUnstabEnd) + 0.5, barY + barH);
+  ctx.moveTo(Math.floor(xMargEnd) + 0.5, barY);
+  ctx.lineTo(Math.floor(xMargEnd) + 0.5, barY + barH);
+  ctx.stroke();
+
+  // Win98 sunken border around bar
+  ctx.strokeStyle = '#808080';
+  ctx.beginPath();
+  ctx.moveTo(padX - 0.5, barY + barH + 0.5);
+  ctx.lineTo(padX - 0.5, barY - 0.5);
+  ctx.lineTo(padX + barW + 0.5, barY - 0.5);
+  ctx.stroke();
+  ctx.strokeStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(padX - 0.5, barY + barH + 0.5);
+  ctx.lineTo(padX + barW + 0.5, barY + barH + 0.5);
+  ctx.lineTo(padX + barW + 0.5, barY - 0.5);
+  ctx.stroke();
+
+  // Compute Aero-only and Net positions in [0, 1]
+  let aeroPos: number;
+  let netPos: number;
+  let scaleTicks: { pos: number; label: string }[];
+
+  if (ext.gyroStabilitySg !== null) {
+    // Gyro-stabilized regime: map Sg in [0..3.0] -> [0..1], with Sg=1.0 @ 0.40, Sg=1.3 @ 0.55
+    const mapSg = (sg: number) => {
+      if (sg <= 1.0) return Math.max(0.02, sg * 0.4);
+      if (sg <= 1.3) return 0.4 + ((sg - 1.0) / 0.3) * 0.15;
+      return Math.min(0.98, 0.55 + ((sg - 1.3) / 1.7) * 0.43);
+    };
+    aeroPos = 0.04; // pure aero is overturning (Sg = 0)
+    netPos = mapSg(ext.gyroStabilitySg);
+    scaleTicks = [
+      { pos: 0.0, label: 'Sg 0' },
+      { pos: 0.4, label: '1.0' },
+      { pos: 0.55, label: '1.3' },
+      { pos: 1.0, label: '3.0+' },
+    ];
+  } else {
+    // Statically stable regime (fins): map Static Margin in [-0.5d .. +2.5d]
+    const mapSm = (sm: number) => {
+      if (sm <= 0) return Math.max(0.02, 0.4 + sm * 0.4);
+      if (sm <= 0.25) return 0.4 + (sm / 0.25) * 0.15;
+      return Math.min(0.98, 0.55 + ((sm - 0.25) / 2.25) * 0.43);
+    };
+    aeroPos = mapSm(ext.staticMarginCal);
+    netPos = Math.min(0.98, aeroPos + (ext.kGyroNmRad > 0 ? 0.06 : 0));
+    scaleTicks = [
+      { pos: 0.0, label: '-1d' },
+      { pos: 0.4, label: '0d' },
+      { pos: 0.55, label: '+0.25d' },
+      { pos: 1.0, label: '+2.5d' },
+    ];
+  }
+
+  // Aero-only hollow marker (bottom)
+  const aeroX = padX + aeroPos * barW;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#505050';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(aeroX, barY + barH - 2);
+  ctx.lineTo(aeroX - 5, barY + barH + 6);
+  ctx.lineTo(aeroX + 5, barY + barH + 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Net (Aero + Spin) solid needle (top)
+  const netX = padX + netPos * barW;
   const netColor =
     ext.stabilityStatus === 'stable'
-      ? '#008000'
+      ? '#006400'
       : ext.stabilityStatus === 'marginal'
-        ? '#806000'
-        : '#cc0000';
+        ? '#8a6d00'
+        : '#a00000';
+  ctx.fillStyle = netColor;
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(netX, barY + 2);
+  ctx.lineTo(netX - 6, barY - 8);
+  ctx.lineTo(netX + 6, barY - 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
 
-  drawRetroChart(canvas, {
-    xMin: -15,
-    xMax: 15,
-    xUnit: '°',
-    xDecimals: 0,
-    leftMin,
-    leftMax: leftMax <= leftMin ? leftMin + 1 : leftMax,
-    leftUnit: mode === 'potential' ? 'J' : 'N·m',
-    leftColor: '#000000',
-    series: [
-      {
-        label: t(locale, 'sim_stab_aero_only'),
-        axis: 'left',
-        color: '#808080',
-        dashed: true,
-        lineWidth: 1.4,
-        points: aeroPts,
-      },
-      {
-        label: t(locale, 'sim_stab_net'),
-        axis: 'left',
-        color: netColor,
-        lineWidth: 2,
-        points: netPts,
-      },
-    ],
-  });
+  // Top caption next to needle
+  ctx.font = 'bold 10px Tahoma, sans-serif';
+  ctx.fillStyle = netColor;
+  const netLabel =
+    ext.gyroStabilitySg !== null
+      ? `Net Sg=${ext.gyroStabilitySg.toFixed(2)}`
+      : `Net SM=+${ext.staticMarginCal.toFixed(2)}d`;
+  ctx.textAlign = netPos > 0.72 ? 'right' : 'left';
+  ctx.fillText(netLabel, netPos > 0.72 ? netX - 8 : netX + 8, barY - 4);
+
+  // Bottom scale ticks
+  ctx.font = '10px Tahoma, sans-serif';
+  ctx.fillStyle = '#333333';
+  for (let i = 0; i < scaleTicks.length; i++) {
+    const tk = scaleTicks[i];
+    const tx = padX + tk.pos * barW;
+    ctx.textAlign = i === 0 ? 'left' : i === scaleTicks.length - 1 ? 'right' : 'center';
+    ctx.fillText(tk.label, tx, barY + barH + 17);
+  }
+  ctx.textAlign = 'left';
 }
 
 /**
@@ -672,13 +759,12 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
 
           <fieldset>
             <legend>${tr('sim_sec_stability')}</legend>
-            <div class="row">
-              <label><input type="radio" name="sim-stab-mode" value="potential" ${ctx.sim.stabilityPlot === 'potential' ? 'checked' : ''} /> ${tr('sim_stab_potential')}</label>
-              <label><input type="radio" name="sim-stab-mode" value="moment" ${ctx.sim.stabilityPlot === 'moment' ? 'checked' : ''} /> ${tr('sim_stab_moment')}</label>
+            <div class="row" style="margin-bottom: 4px;">
+              <span style="font-size: 11px; color: #333;">▼ ${tr('sim_stab_net')} &nbsp;|&nbsp; △ ${tr('sim_stab_aero_only')}</span>
               <span id="sim-stab-badge" class="stab-badge"></span>
             </div>
             <div class="canvas-frame">
-              <canvas id="sim-stability-canvas" style="height: 195px;"></canvas>
+              <canvas id="sim-stability-canvas" style="height: 58px;"></canvas>
             </div>
           </fieldset>
 
@@ -692,22 +778,28 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
           <fieldset>
             <legend>${tr('sim_sec_visual_aero')}</legend>
             <div class="canvas-frame">
-              <canvas id="sim-round-canvas" style="height: 300px;"></canvas>
+              <canvas id="sim-round-canvas" style="height: 290px;"></canvas>
             </div>
           </fieldset>
 
-          <fieldset>
-            <legend>${tr('sim_sec_stitched_curve')}</legend>
-            <div class="canvas-frame">
-              <canvas id="sim-stitched-canvas" style="height: 220px;"></canvas>
-            </div>
-          </fieldset>
+          <div class="sim-charts-row">
+            <fieldset>
+              <legend>${tr('sim_sec_stitched_curve')}</legend>
+              <div class="canvas-frame">
+                <canvas id="sim-stitched-canvas" style="height: 215px;"></canvas>
+              </div>
+            </fieldset>
+
+            <fieldset>
+              <legend>${tr('sim_sec_trajectory')}</legend>
+              <div class="canvas-frame">
+                <canvas id="sim-traj-canvas" style="height: 215px;"></canvas>
+              </div>
+            </fieldset>
+          </div>
 
           <fieldset>
-            <legend>${tr('sim_sec_trajectory')}</legend>
-            <div class="canvas-frame" style="margin-bottom: 6px;">
-              <canvas id="sim-traj-canvas" style="height: 195px;"></canvas>
-            </div>
+            <legend>${tr('sim_sec_range_table')}</legend>
             <div id="sim-range-table"></div>
           </fieldset>
         </div>
@@ -899,7 +991,7 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
 
     const stabCanvas = container.querySelector<HTMLCanvasElement>('#sim-stability-canvas');
     if (stabCanvas) {
-      renderStabilityChart(stabCanvas, ext, ctx.sim.stabilityPlot, ctx.locale);
+      renderStabilityGaugeCanvas(stabCanvas, ext, ctx.locale);
     }
 
     const trajCanvas = container.querySelector<HTMLCanvasElement>('#sim-traj-canvas');
@@ -949,15 +1041,6 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
     ctx.sim.ext = clampExternalConfig(ctx.sim.ext);
     rangeInp.value = String(ctx.sim.ext.maxRangeM);
     updateSimOutputs();
-  });
-
-  container.querySelectorAll<HTMLInputElement>('input[name="sim-stab-mode"]').forEach((radio) => {
-    radio.addEventListener('change', () => {
-      if (radio.checked) {
-        ctx.sim.stabilityPlot = radio.value === 'moment' ? 'moment' : 'potential';
-        updateSimOutputs();
-      }
-    });
   });
 
   updateSimOutputs();

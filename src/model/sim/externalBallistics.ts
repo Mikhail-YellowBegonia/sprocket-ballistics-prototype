@@ -309,10 +309,11 @@ export function simulateExternalBallistics(
     }
   }
 
-  // Add mild slender-body crossflow lift centered at body midpoint
-  const cnSlender = 0.04 * (flyLengthMm / flyRefDiamMm);
+  // Add supersonic/transonic cylindrical body normal force (centered near mid-body)
+  // Prevents boat-tail negative dCn from pushing Cp unrealistically to the very nose tip
+  const cnSlender = 0.28 * (flyLengthMm / flyRefDiamMm);
   cnAlphaBody += cnSlender;
-  cnMomentZ += cnSlender * ((flyZMin + flyZMax) * 0.5);
+  cnMomentZ += cnSlender * (flyZMin + 0.48 * flyLengthMm);
 
   // Add aft fins if Fin-Stabilized trait is enabled
   let cnAlphaTotal = Math.max(0.5, cnAlphaBody);

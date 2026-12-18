@@ -715,6 +715,23 @@ dialog.json-dialog textarea {
   gap: 8px;
 }
 
+.sim-shell .canvas-frame canvas {
+  width: 100%;
+  display: block;
+}
+
+.sim-charts-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+@media (max-width: 1120px) {
+  .sim-charts-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .sim-form-grid {
   display: flex;
   flex-direction: column;
