@@ -13,17 +13,20 @@ import {
   type GunConfig,
   type InternalBallisticsResult,
 } from '../model/sim/internalBallistics';
+import type { HeatConfig } from '../model/sim/shapedCharge';
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
+import { createDefaultHeatConfig, renderHeatSubView } from './heatView';
 import { escapeHtml, formatMass } from './helpers';
 import { drawRetroChart, type ChartSeries } from './retroChart';
 
-export type SimSubTab = 'ballistics';
+export type SimSubTab = 'ballistics' | 'heat';
 
 export interface SimViewState {
   subTab: SimSubTab;
   gun: GunConfig;
   ext: ExternalConfig;
+  heat: HeatConfig;
 }
 
 export function createSimViewState(): SimViewState {
@@ -37,6 +40,7 @@ export function createSimViewState(): SimViewState {
     ext: {
       maxRangeM: 2000,
     },
+    heat: createDefaultHeatConfig(),
   };
 }
 
@@ -715,16 +719,45 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
   const extCfg = ctx.sim.ext;
 
   const barrelMm = Math.round(gun.barrelCalibers * geom.summary.warheadMaxDiameter);
+  const activeTab = ctx.sim.subTab;
 
   container.innerHTML = `
     <div class="sim-shell">
       <div class="sim-subtabs">
-        <button class="sim-subtab active" data-subtab="ballistics">${tr('sim_tab_ballistics')}</button>
-        <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_heat')}</button>
+        <button class="sim-subtab ${activeTab === 'ballistics' ? 'active' : ''}" data-subtab="ballistics">${tr('sim_tab_ballistics')}</button>
+        <button class="sim-subtab ${activeTab === 'heat' ? 'active' : ''}" data-subtab="heat">${tr('sim_tab_heat')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_ke')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_he')}</button>
       </div>
+      <div id="sim-subtab-body"></div>
+    </div>
+  `;
 
+  container.querySelectorAll<HTMLButtonElement>('.sim-subtab[data-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = btn.dataset.subtab as SimSubTab;
+      if (next === ctx.sim.subTab) return;
+      ctx.sim.subTab = next;
+      renderSimulationView(container, ctx);
+    });
+  });
+
+  const bodyEl = container.querySelector<HTMLElement>('#sim-subtab-body');
+  if (!bodyEl) return;
+
+  if (activeTab === 'heat') {
+    renderHeatSubView(bodyEl, {
+      locale: ctx.locale,
+      design: ctx.design,
+      geom,
+      mass,
+      matMap,
+      heat: ctx.sim.heat,
+    });
+    return;
+  }
+
+  bodyEl.innerHTML = `
       <div class="sim-workspace">
         <div class="sim-col-left">
           <fieldset>
@@ -804,7 +837,6 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
           </fieldset>
         </div>
       </div>
-    </div>
   `;
 
   function updateSimOutputs(): void {
