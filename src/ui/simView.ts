@@ -7,6 +7,7 @@ import {
   type ExternalBallisticsResult,
   type ExternalConfig,
 } from '../model/sim/externalBallistics';
+import type { HeConfig } from '../model/sim/heBlast';
 import {
   clampGunConfig,
   simulateInternalBallistics,
@@ -19,10 +20,11 @@ import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { createDefaultHeatConfig, renderHeatSubView } from './heatView';
 import { escapeHtml, formatMass } from './helpers';
+import { createDefaultHeConfig, renderHeSubView } from './heView';
 import { createDefaultKeConfig, renderKeSubView } from './keView';
 import { drawRetroChart, type ChartSeries } from './retroChart';
 
-export type SimSubTab = 'ballistics' | 'heat' | 'ke';
+export type SimSubTab = 'ballistics' | 'heat' | 'ke' | 'he';
 
 export interface SimViewState {
   subTab: SimSubTab;
@@ -30,6 +32,7 @@ export interface SimViewState {
   ext: ExternalConfig;
   heat: HeatConfig;
   ke: KeSimConfig;
+  he: HeConfig;
 }
 
 export function createSimViewState(): SimViewState {
@@ -45,6 +48,7 @@ export function createSimViewState(): SimViewState {
     },
     heat: createDefaultHeatConfig(),
     ke: createDefaultKeConfig(),
+    he: createDefaultHeConfig(),
   };
 }
 
@@ -731,7 +735,7 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
         <button class="sim-subtab ${activeTab === 'ballistics' ? 'active' : ''}" data-subtab="ballistics">${tr('sim_tab_ballistics')}</button>
         <button class="sim-subtab ${activeTab === 'heat' ? 'active' : ''}" data-subtab="heat">${tr('sim_tab_heat')}</button>
         <button class="sim-subtab ${activeTab === 'ke' ? 'active' : ''}" data-subtab="ke">${tr('sim_tab_ke')}</button>
-        <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_he')}</button>
+        <button class="sim-subtab ${activeTab === 'he' ? 'active' : ''}" data-subtab="he">${tr('sim_tab_he')}</button>
       </div>
       <div id="sim-subtab-body"></div>
     </div>
@@ -777,6 +781,26 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       matMap,
       ke: ctx.sim.ke,
       heat: ctx.sim.heat,
+      ballisticsV0Ms: v0,
+      ballisticsV1000Ms: v1k,
+    });
+    return;
+  }
+
+  if (activeTab === 'he') {
+    const ibRef = simulateInternalBallistics(ctx.design, geom, mass, matMap, gun);
+    const ebRef = simulateExternalBallistics(ctx.design, geom, mass, matMap, ibRef, extCfg);
+    const v0 = ibRef.valid ? Math.max(50, ibRef.muzzleVelocityMs) : 600;
+    const row1k = ebRef.valid ? ebRef.rangeTable.find((r) => r.rangeM === 1000) : undefined;
+    const v1k = row1k ? row1k.vMs : v0 * 0.8;
+
+    renderHeSubView(bodyEl, {
+      locale: ctx.locale,
+      design: ctx.design,
+      geom,
+      mass,
+      matMap,
+      he: ctx.sim.he,
       ballisticsV0Ms: v0,
       ballisticsV1000Ms: v1k,
     });
