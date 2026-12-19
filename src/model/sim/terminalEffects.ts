@@ -54,11 +54,15 @@ export interface LayerSankeySlice {
 export interface ExitFanSegment {
   kind: 'main' | 'shatter' | 'armor_spall' | 'he_heavy' | 'he_medium' | 'he_fine';
   halfAngleDeg: number;
-  reachNorm: number; // 0..1 visual radial reach in cabin
-  phiShare: number; // relative destructive potential
+  /** Visual radial reach in [0.22, 1.0] driven by total destructive potential (phiShare) */
+  reachNorm: number;
+  phiShare: number;
   label: string;
   rhaPenMm: number;
   count: number;
+  meanMassG: number;
+  velocityMs: number;
+  sourceName: string;
 }
 
 export type FuzeDetonationLocation =
@@ -273,6 +277,7 @@ export function simulateTerminalEffects(
           : 0;
 
     let maxFragPenAtStandoff = 0;
+    const tierSpreadMul = { fine: 1.14, medium: 1.0, heavy: 0.8 } as const;
     for (const fg of heRes.fragments) {
       const penAtDist = fragmentRhaPenMm(
         fg.meanMassG,
@@ -284,14 +289,18 @@ export function simulateTerminalEffects(
       if (penAtDist > maxFragPenAtStandoff) maxFragPenAtStandoff = penAtDist;
       const kind =
         fg.tier === 'heavy' ? 'he_heavy' : fg.tier === 'medium' ? 'he_medium' : 'he_fine';
+      const phiShare = fragGroupPhi(fg) / totalHePhi;
       frontFans.push({
         kind,
-        halfAngleDeg: Math.max(15, Math.min(82, fg.sprayAngleDeg)),
-        reachNorm: Math.max(0.2, Math.min(1.0, penAtDist / 16)),
-        phiShare: fragGroupPhi(fg) / totalHePhi,
+        halfAngleDeg: Math.max(14, Math.min(82, fg.sprayAngleDeg * tierSpreadMul[fg.tier])),
+        reachNorm: Math.max(0.28, Math.min(1.0, 0.28 + phiShare * 1.4)),
+        phiShare,
         label: `${fg.count}× ${fg.meanMassG.toFixed(1)}g`,
         rhaPenMm: penAtDist,
         count: fg.count,
+        meanMassG: fg.meanMassG,
+        velocityMs: fg.forwardVelMs,
+        sourceName: `HE (${fg.tier})`,
       });
     }
 
@@ -330,11 +339,14 @@ export function simulateTerminalEffects(
         exitFans.push({
           kind: 'armor_spall',
           halfAngleDeg: 30,
-          reachNorm: defeatedArmor ? 0.85 : 0.55,
+          reachNorm: defeatedArmor ? 0.82 : 0.55,
           phiShare: 0.45,
           label: `${spall.count}× spall`,
           rhaPenMm: spall.rhaPen0mMm,
           count: spall.count,
+          meanMassG: spall.meanMassG,
+          velocityMs: spall.forwardVelMs,
+          sourceName: spall.materialName,
         });
       }
     }
@@ -554,34 +566,44 @@ export function simulateTerminalEffects(
     exitFans.push({
       kind: 'main',
       halfAngleDeg: 3.5,
-      reachNorm: Math.max(0.25, Math.min(1.0, resMainPhi / phi0)),
+      reachNorm: Math.max(0.32, Math.min(1.0, resMainPhi / phi0)),
       phiShare: resMainPhi / phi0,
       label: `${Math.round(keRes.residualVelocityMs)} m/s`,
       rhaPenMm: keRes.rhaRef0Mm * (resMainPhi / phi0),
       count: 1,
+      meanMassG: (lastNode?.stateOut?.massKg ?? 0) * 1000,
+      velocityMs: keRes.residualVelocityMs,
+      sourceName: 'Main Penetrator',
     });
     if (lastShatterGroup && shatterPhiCarry > 0) {
       exitFans.push({
         kind: 'shatter',
-        halfAngleDeg: 13,
-        reachNorm: Math.max(0.25, Math.min(0.85, shatterPhiCarry / phi0 + 0.25)),
+        halfAngleDeg: 14,
+        reachNorm: Math.max(0.3, Math.min(0.88, 0.25 + (shatterPhiCarry / phi0) * 1.1)),
         phiShare: shatterPhiCarry / phi0,
         label: `${lastShatterGroup.count}× shatter`,
         rhaPenMm: lastShatterGroup.rhaPen0mMm,
         count: lastShatterGroup.count,
+        meanMassG: lastShatterGroup.meanMassG,
+        velocityMs: lastShatterGroup.forwardVelMs,
+        sourceName: 'Shattered Core',
       });
     }
   }
 
   if (lastCabinSpall) {
+    const spShare = Math.min(0.45, fragGroupPhi(lastCabinSpall) / phi0);
     exitFans.push({
       kind: 'armor_spall',
       halfAngleDeg: 28,
-      reachNorm: 0.62,
-      phiShare: Math.min(0.35, fragGroupPhi(lastCabinSpall) / phi0),
+      reachNorm: Math.max(0.35, Math.min(0.82, 0.3 + spShare * 1.1)),
+      phiShare: spShare,
       label: `${lastCabinSpall.count}× spall`,
       rhaPenMm: lastCabinSpall.rhaPen0mMm,
       count: lastCabinSpall.count,
+      meanMassG: lastCabinSpall.meanMassG,
+      velocityMs: lastCabinSpall.forwardVelMs,
+      sourceName: lastCabinSpall.materialName,
     });
   }
 
@@ -596,18 +618,25 @@ export function simulateTerminalEffects(
       });
       cabinOverpressureKPa = heRes.valid ? Math.min(800, 140 * Math.cbrt(heRes.tntEquivalentKg)) : 0;
       if (heRes.valid) {
+        const tierSpreadMul = { fine: 1.14, medium: 1.0, heavy: 0.8 } as const;
+        const maxFgPhi = Math.max(1e-6, ...heRes.fragments.map((f) => fragGroupPhi(f)));
         for (const fg of heRes.fragments) {
           allFragments.push(fg);
           const kind =
             fg.tier === 'heavy' ? 'he_heavy' : fg.tier === 'medium' ? 'he_medium' : 'he_fine';
+          const fgPhi = fragGroupPhi(fg);
           exitFans.push({
             kind,
-            halfAngleDeg: Math.max(18, Math.min(78, fg.sprayAngleDeg)),
-            reachNorm: Math.max(0.3, Math.min(0.95, fg.rhaPen0mMm / 14)),
-            phiShare: Math.min(0.45, fragGroupPhi(fg) / phi0),
+            halfAngleDeg: Math.max(16, Math.min(80, fg.sprayAngleDeg * tierSpreadMul[fg.tier])),
+            // Radius proportional to total destructive potential of this tier
+            reachNorm: Math.max(0.32, Math.min(0.96, 0.3 + (fgPhi / maxFgPhi) * 0.64)),
+            phiShare: Math.min(0.6, fgPhi / phi0),
             label: `${fg.count}× ${fg.meanMassG.toFixed(1)}g`,
             rhaPenMm: fg.rhaPen0mMm,
             count: fg.count,
+            meanMassG: fg.meanMassG,
+            velocityMs: fg.forwardVelMs,
+            sourceName: `HE (${fg.tier})`,
           });
         }
       }
@@ -636,11 +665,14 @@ export function simulateTerminalEffects(
           exitFans.push({
             kind: 'armor_spall',
             halfAngleDeg: 30,
-            reachNorm: 0.55,
+            reachNorm: 0.58,
             phiShare: 0.3,
             label: `${sp.count}× spall`,
             rhaPenMm: sp.rhaPen0mMm,
             count: sp.count,
+            meanMassG: sp.meanMassG,
+            velocityMs: sp.forwardVelMs,
+            sourceName: sp.materialName,
           });
         }
       } else {

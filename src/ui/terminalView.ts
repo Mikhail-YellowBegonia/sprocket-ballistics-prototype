@@ -20,8 +20,8 @@ import {
 } from '../model/sim/terminalEffects';
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
-import { escapeHtml, formatMass } from './helpers';
-import { drawRetroChart } from './retroChart';
+import { escapeHtml } from './helpers';
+import { createRng, GLOBAL_VFX_SEED } from './noise';
 
 export function createDefaultTerminalConfig(): TerminalEffectsConfig {
   return {
@@ -122,11 +122,52 @@ function findPrimaryLayerIndex(
   return bestIdx;
 }
 
+function blastVerdictText(locale: Locale, res: TerminalEffectsResult): string {
+  const p = Math.round(res.cabinOverpressureKPa);
+  if (p >= 250) return t(locale, 'term_blast_catastrophic', { p });
+  if (p >= 100) return t(locale, 'term_blast_lethal', { p });
+  if (p >= 35) return t(locale, 'term_blast_severe', { p });
+  if (p >= 10) return t(locale, 'term_blast_light', { p });
+  if (res.frontReflectedKPa >= 10 && res.frontReflectedKPa < 9000) {
+    return t(locale, 'term_front_blast', { p: Math.round(res.frontReflectedKPa) });
+  }
+  return t(locale, 'term_blast_none');
+}
+
+interface FanHitRegion {
+  id: string;
+  ox: number;
+  oy: number;
+  dir: 1 | -1;
+  radPx: number;
+  halfRad: number;
+  fan: ExitFanSegment;
+}
+
+interface PlateHitRegion {
+  layerIndex: number;
+  x0: number;
+  x1: number;
+  padT: number;
+  plateH: number;
+}
+
+interface TerminalHoverState {
+  fanId: string | null;
+  plateIndex: number | null;
+  mx: number;
+  my: number;
+}
+
+interface CutawayHitCache {
+  fans: FanHitRegion[];
+  plates: PlateHitRegion[];
+}
+
 /**
- * Draws clean, uncluttered radar-sector dispersion fans at (ox, oy) pointing in dir (+1 right, -1 left):
- * - Merges 3 HE tiers into at most 2 clean layers (outer fine/med wide sector + inner heavy core)
- * - Removes noisy random rays; uses crisp low-alpha fills + outer arc borders + staggered labels
- * - Main surviving penetrator drawn as a crisp solid core arrow on top
+ * Draws all 3 HE tiers (Fine / Medium / Heavy) + Spall + Shatter + Main as distinct sectors:
+ * - Radius = total destructive potential, Angle = dispersion cone angle
+ * - When hovered: sector becomes translucent and reveals individual deterministic fragment trajectories!
  */
 function drawDispersionFans(
   ctx: CanvasRenderingContext2D,
@@ -135,53 +176,79 @@ function drawDispersionFans(
   maxReachPx: number,
   fans: ExitFanSegment[],
   dir: 1 | -1,
+  idPrefix: string,
+  hoveredFanId: string | null,
+  hitOut: FanHitRegion[],
 ): void {
   if (fans.length === 0) return;
 
-  // Collapse he_fine + he_medium into a single outer HE sector to prevent muddy triple-overlap
-  const merged: ExitFanSegment[] = [];
-  let heOuter: ExitFanSegment | null = null;
-  for (const f of fans) {
-    if (f.kind === 'he_fine' || f.kind === 'he_medium') {
-      if (!heOuter) {
-        heOuter = { ...f, kind: 'he_medium', label: `HE ±${Math.round(f.halfAngleDeg)}°` };
-      } else {
-        heOuter.halfAngleDeg = Math.max(heOuter.halfAngleDeg, f.halfAngleDeg);
-        heOuter.reachNorm = Math.max(heOuter.reachNorm, f.reachNorm);
-        heOuter.count += f.count;
-        heOuter.label = `HE ±${Math.round(heOuter.halfAngleDeg)}°`;
-      }
-    } else {
-      merged.push(f);
-    }
-  }
-  if (heOuter) merged.push(heOuter);
-
   // Widest first so narrower/denser sectors & main core sit cleanly on top
-  const sorted = [...merged].sort((a, b) => b.halfAngleDeg - a.halfAngleDeg);
+  const sorted = [...fans].sort((a, b) => b.halfAngleDeg - a.halfAngleDeg);
 
-  const styleMap: Record<ExitFanSegment['kind'], { fill: string; stroke: string; text: string }> = {
-    he_fine: { fill: 'rgba(235, 175, 20, 0.14)', stroke: '#b8860b', text: '#8a6500' },
-    he_medium: { fill: 'rgba(230, 140, 15, 0.16)', stroke: '#c45b00', text: '#994400' },
-    he_heavy: { fill: 'rgba(204, 68, 0, 0.24)', stroke: '#992200', text: '#801a00' },
-    armor_spall: { fill: 'rgba(29, 95, 167, 0.20)', stroke: '#104080', text: '#104080' },
-    shatter: { fill: 'rgba(0, 145, 145, 0.24)', stroke: '#006666', text: '#005555' },
-    main: { fill: 'rgba(0, 140, 0, 0.85)', stroke: '#004d00', text: '#005500' },
+  const styleMap: Record<
+    ExitFanSegment['kind'],
+    { fill: string; hoverFill: string; stroke: string; text: string; rays: number }
+  > = {
+    he_fine: {
+      fill: 'rgba(240, 196, 25, 0.16)',
+      hoverFill: 'rgba(240, 196, 25, 0.06)',
+      stroke: '#b8860b',
+      text: '#8a6500',
+      rays: 22,
+    },
+    he_medium: {
+      fill: 'rgba(230, 138, 0, 0.20)',
+      hoverFill: 'rgba(230, 138, 0, 0.07)',
+      stroke: '#cc5500',
+      text: '#994400',
+      rays: 18,
+    },
+    he_heavy: {
+      fill: 'rgba(204, 68, 0, 0.26)',
+      hoverFill: 'rgba(204, 68, 0, 0.08)',
+      stroke: '#992200',
+      text: '#801a00',
+      rays: 12,
+    },
+    armor_spall: {
+      fill: 'rgba(29, 95, 167, 0.22)',
+      hoverFill: 'rgba(29, 95, 167, 0.07)',
+      stroke: '#104080',
+      text: '#104080',
+      rays: 16,
+    },
+    shatter: {
+      fill: 'rgba(0, 145, 145, 0.26)',
+      hoverFill: 'rgba(0, 145, 145, 0.08)',
+      stroke: '#006666',
+      text: '#005555',
+      rays: 7,
+    },
+    main: {
+      fill: 'rgba(0, 140, 0, 0.85)',
+      hoverFill: 'rgba(0, 160, 0, 0.95)',
+      stroke: '#004d00',
+      text: '#005500',
+      rays: 0,
+    },
   };
 
-  const labelsToDraw: { x: number; y: number; color: string; text: string }[] = [];
-
-  for (const fan of sorted) {
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const fan = sorted[idx];
+    const id = `${idPrefix}_${fan.kind}_${idx}`;
     const st = styleMap[fan.kind];
     const radPx = Math.max(26, fan.reachNorm * maxReachPx);
+    const halfRad = (Math.min(80, fan.halfAngleDeg) * Math.PI) / 180;
+    const isHovered = hoveredFanId === id;
+
+    hitOut.push({ id, ox, oy, dir, radPx, halfRad: Math.max(0.12, halfRad), fan });
 
     if (fan.kind === 'main') {
-      // Crisp solid core arrow for surviving main penetrator
       const endX = ox + dir * radPx;
       ctx.save();
-      ctx.fillStyle = st.fill;
-      ctx.strokeStyle = st.stroke;
-      ctx.lineWidth = 1.2;
+      ctx.fillStyle = isHovered ? st.hoverFill : st.fill;
+      ctx.strokeStyle = isHovered ? '#000000' : st.stroke;
+      ctx.lineWidth = isHovered ? 1.8 : 1.2;
       ctx.beginPath();
       ctx.moveTo(ox, oy - 3.5);
       ctx.lineTo(endX - dir * 10, oy - 3.5);
@@ -194,63 +261,83 @@ function drawDispersionFans(
       ctx.fill();
       ctx.stroke();
       ctx.restore();
-      labelsToDraw.push({
-        x: endX + dir * 4,
-        y: oy + 3,
-        color: st.text,
-        text: `Main ${fan.label}`,
-      });
       continue;
     }
 
-    const halfRad = (Math.min(78, fan.halfAngleDeg) * Math.PI) / 180;
     const baseAngle = dir === 1 ? 0 : Math.PI;
-
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(ox, oy);
     ctx.arc(ox, oy, radPx, baseAngle - halfRad, baseAngle + halfRad);
     ctx.closePath();
-    ctx.fillStyle = st.fill;
+    ctx.fillStyle = isHovered ? st.hoverFill : st.fill;
     ctx.fill();
-    ctx.strokeStyle = st.stroke;
-    ctx.lineWidth = 1.1;
+    ctx.strokeStyle = isHovered ? '#000000' : st.stroke;
+    ctx.lineWidth = isHovered ? 1.5 : 1;
     ctx.stroke();
-    ctx.restore();
 
-    if (dir === 1) {
-      const lblAngle = -halfRad * 0.78;
-      labelsToDraw.push({
-        x: ox + Math.cos(lblAngle) * (radPx + 4),
-        y: oy + Math.sin(lblAngle) * (radPx + 4),
-        color: st.text,
-        text:
-          fan.kind === 'armor_spall'
-            ? `Spall ±${Math.round(fan.halfAngleDeg)}°`
-            : fan.kind === 'shatter'
-              ? `Shatter ±${Math.round(fan.halfAngleDeg)}°`
-              : fan.kind === 'he_heavy'
-                ? `HE Core`
-                : fan.label,
-      });
-    }
-  }
-
-  // Draw staggered callout labels in right cabin (prevent vertical overlap)
-  if (dir === 1 && labelsToDraw.length > 0) {
-    labelsToDraw.sort((a, b) => a.y - b.y);
-    ctx.save();
-    ctx.font = 'bold 9px Tahoma, sans-serif';
-    ctx.textAlign = 'left';
-    let lastY = -999;
-    for (const lb of labelsToDraw) {
-      const y = Math.max(lastY + 11, lb.y);
-      lastY = y;
-      ctx.fillStyle = lb.color;
-      ctx.fillText(lb.text, lb.x, y);
+    // Progressive disclosure: on hover, reveal individual deterministic fragment trajectories!
+    if (isHovered && st.rays > 0) {
+      const rng = createRng(GLOBAL_VFX_SEED ^ (idx * 7919 + 0x31a7));
+      const nRays = Math.min(st.rays, Math.max(3, fan.count));
+      ctx.strokeStyle = st.stroke;
+      ctx.lineWidth = fan.kind === 'he_heavy' || fan.kind === 'shatter' ? 1.4 : 1.0;
+      for (let i = 0; i < nRays; i++) {
+        const a = baseAngle + (rng() * 2 - 1) * halfRad * 0.94;
+        const len = radPx * (0.45 + 0.55 * rng());
+        const tx = ox + Math.cos(a) * len;
+        const ty = oy + Math.sin(a) * len;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        // Fragment tip dot
+        ctx.fillStyle = st.stroke;
+        ctx.fillRect(tx - 1.5, ty - 1.5, 3, 3);
+      }
     }
     ctx.restore();
   }
+}
+
+/** Draws a classic Win98 #ffffe1 tooltip box inside the canvas bounds. */
+function drawCanvasTooltip(
+  ctx: CanvasRenderingContext2D,
+  mx: number,
+  my: number,
+  cssW: number,
+  cssH: number,
+  lines: string[],
+): void {
+  if (lines.length === 0) return;
+  ctx.save();
+  ctx.font = '10px Tahoma, sans-serif';
+  const padX = 7;
+  const padY = 5;
+  const lineH = 13;
+  let boxW = 0;
+  for (const l of lines) boxW = Math.max(boxW, ctx.measureText(l).width);
+  boxW = Math.ceil(boxW) + padX * 2;
+  const boxH = lines.length * lineH + padY * 2;
+
+  let bx = mx + 12;
+  let by = my + 12;
+  if (bx + boxW > cssW - 6) bx = Math.max(6, mx - boxW - 10);
+  if (by + boxH > cssH - 6) by = Math.max(6, my - boxH - 10);
+
+  ctx.fillStyle = '#ffffe1';
+  ctx.fillRect(bx, by, boxW, boxH);
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(Math.floor(bx) + 0.5, Math.floor(by) + 0.5, boxW, boxH);
+
+  ctx.fillStyle = '#000000';
+  lines.forEach((line, i) => {
+    if (i === 0) ctx.font = 'bold 10px Tahoma, sans-serif';
+    else ctx.font = '10px Tahoma, sans-serif';
+    ctx.fillText(line, bx + padX, by + padY + 9 + i * lineH);
+  });
+  ctx.restore();
 }
 
 /** Draws distinct engineering symbols for the 3 in-armor termination modes. */
@@ -355,9 +442,11 @@ function renderTerminalCutawayCanvas(
   matMap: Map<string, Material>,
   res: TerminalEffectsResult,
   locale: Locale,
-): void {
+  hover: TerminalHoverState,
+): CutawayHitCache {
+  const hitCache: CutawayHitCache = { fans: [], plates: [] };
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return hitCache;
 
   const dpr = window.devicePixelRatio || 1;
   const cssW = canvas.clientWidth || 960;
@@ -375,11 +464,11 @@ function renderTerminalCutawayCanvas(
     ctx.fillStyle = '#a00000';
     ctx.font = 'bold 12px Tahoma, sans-serif';
     ctx.fillText(t(locale, (res.errorCode ?? 'err_sim_l1_blocked') as I18nKey), 16, 30);
-    return;
+    return hitCache;
   }
 
   const layers = res.stack.layers;
-  if (layers.length === 0) return;
+  if (layers.length === 0) return hitCache;
 
   // Horizontal 3-zone layout
   const padT = 44;
@@ -502,6 +591,9 @@ function renderTerminalCutawayCanvas(
     const l = layers[i];
     const q = quads[i];
     const midX = (q.x0 + q.x1) * 0.5;
+    const isPlateHovered = hover.plateIndex === i;
+    hitCache.plates.push({ layerIndex: i, x0: q.x0, x1: q.x1, padT, plateH });
+
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(q.tlX, padT);
@@ -513,8 +605,8 @@ function renderTerminalCutawayCanvas(
     if (l.isVoid) {
       ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
       ctx.fill();
-      ctx.strokeStyle = '#78909c';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = isPlateHovered ? '#000080' : '#78909c';
+      ctx.lineWidth = isPlateHovered ? 1.5 : 1;
       ctx.setLineDash([3, 3]);
       ctx.stroke();
       ctx.setLineDash([]);
@@ -525,8 +617,8 @@ function renderTerminalCutawayCanvas(
     } else {
       ctx.fillStyle = l.color;
       ctx.fill();
-      ctx.strokeStyle = '#111111';
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = isPlateHovered ? '#000080' : '#111111';
+      ctx.lineWidth = isPlateHovered ? 2 : 1;
       ctx.stroke();
       ctx.fillStyle = '#111111';
       ctx.font = '10px Tahoma, sans-serif';
@@ -744,33 +836,68 @@ function renderTerminalCutawayCanvas(
     }
 
     if (res.frontFans.length > 0) {
-      drawDispersionFans(ctx, fx, centerY, Math.min(82, approachW * 0.55), res.frontFans, -1);
+      drawDispersionFans(
+        ctx,
+        fx,
+        centerY,
+        Math.min(82, approachW * 0.55),
+        res.frontFans,
+        -1,
+        'front',
+        hover.fanId,
+        hitCache.fans,
+      );
     }
     drawStopSymbol(ctx, 'detonated_spall', fx, centerY, fx);
   }
 
-  // --- Zone 3: Right Behind-Armor Cabin Dispersion Fans & Cabin Blast Ring ---
+  // --- Zone 3: Right Behind-Armor Cabin Dispersion Fans & Explicit Overpressure Badge ---
   const lastQ = quads[quads.length - 1];
   const exitX = faceXAtY(lastQ.trX, lastQ.brX, centerY);
   const fanMaxReach = Math.max(60, Math.min(plateH * 0.56, cssW - exitX - 18));
 
   if (res.cabinOverpressureKPa > 10) {
-    // Subtle behind-armor overpressure ring
     const ringR = Math.min(fanMaxReach * 0.85, 20 + Math.sqrt(res.cabinOverpressureKPa) * 3.5);
     ctx.save();
-    ctx.fillStyle = 'rgba(230, 120, 20, 0.14)';
+    ctx.fillStyle = 'rgba(230, 120, 20, 0.12)';
     ctx.strokeStyle = '#cc5500';
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
-    ctx.arc(exitX + 18, centerY, ringR, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.arc(exitX + 14, centerY, ringR, -Math.PI * 0.5, Math.PI * 0.5);
     ctx.fill();
     ctx.stroke();
     ctx.restore();
   }
 
   if (res.exitFans.length > 0) {
-    drawDispersionFans(ctx, exitX, centerY, fanMaxReach, res.exitFans, 1);
+    drawDispersionFans(
+      ctx,
+      exitX,
+      centerY,
+      fanMaxReach,
+      res.exitFans,
+      1,
+      'exit',
+      hover.fanId,
+      hitCache.fans,
+    );
   }
+
+  // Explicit Overpressure Verdict badge directly visible at bottom-right of Cabin Zone
+  const blastText = blastVerdictText(locale, res);
+  ctx.save();
+  ctx.font = 'bold 10px Tahoma, sans-serif';
+  const btw = ctx.measureText(blastText).width;
+  const bbx = Math.max(armorRight + 8, cssW - btw - 20);
+  const bby = cssH - 22;
+  ctx.fillStyle = res.cabinOverpressureKPa >= 35 ? '#f2dede' : '#ffffe1';
+  ctx.fillRect(bbx, bby, btw + 10, 16);
+  ctx.strokeStyle = res.cabinOverpressureKPa >= 35 ? '#a00000' : '#666666';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(Math.floor(bbx) + 0.5, Math.floor(bby) + 0.5, Math.ceil(btw + 10), 16);
+  ctx.fillStyle = res.cabinOverpressureKPa >= 35 ? '#a00000' : '#222222';
+  ctx.fillText(blastText, bbx + 5, bby + 11);
+  ctx.restore();
 
   // Compact top-left color/texture legend
   const legItems = [
@@ -790,6 +917,36 @@ function renderTerminalCutawayCanvas(
     ctx.fillText(item.label, lx + 13, 16);
     lx += 13 + ctx.measureText(item.label).width + 12;
   }
+
+  // Interactive Hover Tooltip (Fan sector takes priority over armor plate)
+  if (hover.fanId) {
+    const hit = hitCache.fans.find((f) => f.id === hover.fanId);
+    if (hit) {
+      const f = hit.fan;
+      drawCanvasTooltip(ctx, hover.mx, hover.my, cssW, cssH, [
+        `${f.sourceName}  (±${f.halfAngleDeg.toFixed(0)}°)`,
+        `${t(locale, 'he_col_count')}: ${f.count.toLocaleString()}   |   ${t(locale, 'he_col_mass')}: ${f.meanMassG.toFixed(1)} g`,
+        `${t(locale, 'he_col_vel')}: ${Math.round(f.velocityMs)} m/s   |   RHA: ${f.rhaPenMm.toFixed(1)} mm`,
+      ]);
+    }
+  } else if (hover.plateIndex !== null && layers[hover.plateIndex]) {
+    const l = layers[hover.plateIndex];
+    const sl = res.sankeySlices.find((s) => s.layerIndex === hover.plateIndex);
+    const effs = l.trigramEffects.map((e) => effectLabel(locale, e.kind));
+    if (sl?.triggeredShatter) effs.push(t(locale, 'term_tag_shatter'));
+    if (sl?.triggeredSpall) effs.push(t(locale, 'term_tag_spall'));
+    const losMm = l.isVoid
+      ? l.thicknessMm
+      : Math.round(l.thicknessMm / Math.max(0.2, Math.cos((l.obliquityDeg * Math.PI) / 180)));
+    drawCanvasTooltip(ctx, hover.mx, hover.my, cssW, cssH, [
+      `#${hover.plateIndex + 1} ${l.materialName}`,
+      `${l.thicknessMm} mm @ ${l.obliquityDeg}° (LOS ${losMm} mm)`,
+      `${t(locale, 'ke_col_effects')}: ${effs.length ? effs.join(', ') : '—'}`,
+      `${t(locale, 'ke_col_outcome')}: ${sl ? outcomeLabel(locale, sl.outcome) : '—'}`,
+    ]);
+  }
+
+  return hitCache;
 }
 
 export function renderTerminalSubView(
@@ -828,6 +985,7 @@ export function renderTerminalSubView(
         <div class="canvas-frame">
           <canvas id="term-cutaway-canvas" style="height: 320px;"></canvas>
         </div>
+        <div style="font-size: 11px; color: #444; margin-top: 3px;">${tr('term_hover_hint')}</div>
       </fieldset>
 
       <div class="sim-workspace">
@@ -914,22 +1072,28 @@ export function renderTerminalSubView(
             <div id="term-summary-grid" class="summary-grid" style="margin-bottom: 6px;"></div>
             <div id="term-tree-table" class="table-wrap"></div>
           </fieldset>
-
-          <fieldset id="term-frags-fs" style="display:none;">
-            <legend>${tr('term_sec_frags')}</legend>
-            <div id="term-frags-table" class="table-wrap"></div>
-          </fieldset>
-
-          <fieldset id="term-blast-fs" style="display:none;">
-            <legend>${tr('he_sec_blast_curve')}</legend>
-            <div class="canvas-frame">
-              <canvas id="term-blast-canvas" style="height: 195px;"></canvas>
-            </div>
-          </fieldset>
         </div>
       </div>
     </div>
   `;
+
+  let lastResult: TerminalEffectsResult | null = null;
+  let lastHits: CutawayHitCache = { fans: [], plates: [] };
+  const hoverState: TerminalHoverState = { fanId: null, plateIndex: null, mx: 0, my: 0 };
+
+  function redrawCanvasOnly(): void {
+    const canvas = container.querySelector<HTMLCanvasElement>('#term-cutaway-canvas');
+    if (canvas && lastResult) {
+      lastHits = renderTerminalCutawayCanvas(
+        canvas,
+        opts.geom,
+        opts.matMap,
+        lastResult,
+        opts.locale,
+        hoverState,
+      );
+    }
+  }
 
   function evaluateAndDraw(): void {
     const res = simulateTerminalEffects(
@@ -940,6 +1104,7 @@ export function renderTerminalSubView(
       opts.term,
       opts.heat,
     );
+    lastResult = res;
 
     const wedgeEl = container.querySelector<HTMLElement>('#term-wedge-note');
     if (wedgeEl) {
@@ -975,11 +1140,10 @@ export function renderTerminalSubView(
 
         sumEl.innerHTML = `
           <div class="summary-item" style="grid-column:1/-1;"><span>${tr('ke_verdict')}</span><span class="${verdictCls}">${verdictTxt}</span></div>
+          <div class="summary-item" style="grid-column:1/-1;"><span>${tr('term_blast_verdict')}</span><span class="summary-val">${escapeHtml(blastVerdictText(opts.locale, res))}</span></div>
           <div class="summary-item"><span>${tr('term_out_fuze_det')}</span><span class="summary-val">${detLocLabel(opts.locale, res.detonationLocation)}</span></div>
-          <div class="summary-item"><span>${tr('term_out_cabin_p')}</span><span class="summary-val">${res.cabinOverpressureKPa > 0 ? `${Math.round(res.cabinOverpressureKPa)} kPa` : '—'}</span></div>
           <div class="summary-item"><span>${tr('ke_res_vel')}</span><span class="summary-val">${Math.round(res.ke.residualVelocityMs)} m/s</span></div>
           <div class="summary-item"><span>${tr('ke_res_ke')}</span><span class="summary-val">${res.ke.residualEnergyKJ.toFixed(1)} kJ</span></div>
-          <div class="summary-item"><span>${tr('ke_pen_ld')}</span><span class="summary-val">${res.ke.initialPenetrator.lengthMm.toFixed(0)} × Ø${res.ke.initialPenetrator.diameterMm.toFixed(1)} mm</span></div>
           <div class="summary-item"><span>${tr('ke_rha_ref')}</span><span class="summary-val">${Math.round(res.ke.rhaRef0Mm)} / ${Math.round(res.ke.rhaRef30Mm)} / ${Math.round(res.ke.rhaRef60Mm)} mm</span></div>
         `;
 
@@ -1018,88 +1182,7 @@ export function renderTerminalSubView(
       }
     }
 
-    // Unified FragmentGroup table
-    const fragsFs = container.querySelector<HTMLElement>('#term-frags-fs');
-    const fragsTbl = container.querySelector<HTMLElement>('#term-frags-table');
-    if (fragsFs && fragsTbl) {
-      if (res.valid && res.allFragments.length > 0) {
-        fragsFs.style.display = '';
-        fragsTbl.innerHTML = `
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>${tr('term_fcol_src')}</th>
-                <th>${tr('he_col_count')}</th>
-                <th>${tr('he_col_mass')}</th>
-                <th>${tr('he_col_vel')}</th>
-                <th>${tr('he_col_pen0')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${res.allFragments
-                .map(
-                  (f) => `
-                <tr>
-                  <td>${escapeHtml(f.source)} (${escapeHtml(f.tier)})</td>
-                  <td>${f.count.toLocaleString()}</td>
-                  <td>${f.meanMassG.toFixed(1)} g</td>
-                  <td>${Math.round(f.forwardVelMs)} m/s</td>
-                  <td>${f.rhaPen0mMm.toFixed(1)} mm</td>
-                </tr>
-              `,
-                )
-                .join('')}
-            </tbody>
-          </table>
-        `;
-      } else {
-        fragsFs.style.display = 'none';
-      }
-    }
-
-    // Blast Overpressure chart (shown whenever HE detonated)
-    const blastFs = container.querySelector<HTMLElement>('#term-blast-fs');
-    const blastCanvas = container.querySelector<HTMLCanvasElement>('#term-blast-canvas');
-    if (blastFs && blastCanvas) {
-      if (res.valid && res.he && res.he.valid && res.he.blastSamples.length >= 2) {
-        blastFs.style.display = '';
-        const yCeil = Math.min(600, Math.max(120, Math.max(...res.he.blastSamples.map((s) => s.incidentKPa)) * 1.1));
-        drawRetroChart(blastCanvas, {
-          xMin: 0,
-          xMax: res.he.maxRadiusM,
-          xUnit: 'm',
-          xDecimals: 1,
-          leftMin: 0,
-          leftMax: yCeil,
-          leftUnit: 'kPa',
-          leftColor: '#000080',
-          series: [
-            {
-              label: tr('he_leg_incident'),
-              axis: 'left',
-              color: '#000080',
-              lineWidth: 1.8,
-              points: res.he.blastSamples.map((s) => ({ x: s.distanceM, y: Math.min(yCeil, s.incidentKPa) })),
-            },
-            {
-              label: tr('he_leg_reflected'),
-              axis: 'left',
-              color: '#cc0000',
-              dashed: true,
-              lineWidth: 1.5,
-              points: res.he.blastSamples.map((s) => ({ x: s.distanceM, y: Math.min(yCeil, s.reflectedKPa) })),
-            },
-          ],
-        });
-      } else {
-        blastFs.style.display = 'none';
-      }
-    }
-
-    const canvas = container.querySelector<HTMLCanvasElement>('#term-cutaway-canvas');
-    if (canvas) {
-      renderTerminalCutawayCanvas(canvas, opts.geom, opts.matMap, res, opts.locale);
-    }
+    redrawCanvasOnly();
   }
 
   // Bind inputs
@@ -1202,8 +1285,56 @@ export function renderTerminalSubView(
     renderTerminalSubView(container, opts);
   });
 
-  // Unused helper import silence guard
-  void formatMass;
+  // Interactive Hover hit-testing on Cutaway Canvas (fans checked narrowest-first)
+  const cutawayCanvas = container.querySelector<HTMLCanvasElement>('#term-cutaway-canvas');
+  cutawayCanvas?.addEventListener('pointermove', (ev) => {
+    const rect = cutawayCanvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+
+    // 1. Check fans from topmost (narrowest, end of array) to widest
+    let hitFanId: string | null = null;
+    for (let i = lastHits.fans.length - 1; i >= 0; i--) {
+      const f = lastHits.fans[i];
+      const dx = mx - f.ox;
+      const dy = my - f.oy;
+      const dist = Math.hypot(dx, dy);
+      if (dist > f.radPx + 4 || dist < 4) continue;
+      if (f.dir === 1 && dx < -2) continue;
+      if (f.dir === -1 && dx > 2) continue;
+      const ang = Math.atan2(dy, f.dir === 1 ? dx : -dx);
+      if (Math.abs(ang) <= f.halfRad) {
+        hitFanId = f.id;
+        break;
+      }
+    }
+
+    // 2. Check armor plates if no fan hit
+    let hitPlate: number | null = null;
+    if (!hitFanId) {
+      for (const p of lastHits.plates) {
+        if (mx >= p.x0 && mx <= p.x1 && my >= p.padT && my <= p.padT + p.plateH) {
+          hitPlate = p.layerIndex;
+          break;
+        }
+      }
+    }
+
+    hoverState.fanId = hitFanId;
+    hoverState.plateIndex = hitPlate;
+    hoverState.mx = mx;
+    hoverState.my = my;
+    cutawayCanvas.style.cursor = hitFanId || hitPlate !== null ? 'crosshair' : 'default';
+    redrawCanvasOnly();
+  });
+
+  cutawayCanvas?.addEventListener('pointerleave', () => {
+    if (hoverState.fanId !== null || hoverState.plateIndex !== null) {
+      hoverState.fanId = null;
+      hoverState.plateIndex = null;
+      redrawCanvasOnly();
+    }
+  });
 
   evaluateAndDraw();
 }

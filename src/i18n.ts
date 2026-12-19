@@ -397,6 +397,14 @@ const EN = {
   term_tag_shatter: 'Shatter!',
   term_tag_spall: 'Rear Spall!',
   term_fcol_src: 'Source (Tier)',
+  term_hover_hint: 'Hover any fragment fan sector or armor plate for details & individual trajectories.',
+  term_blast_verdict: 'Overpressure Verdict',
+  term_blast_none: '0 kPa — No Blast',
+  term_blast_light: '{p} kPa — Light / Concussive',
+  term_blast_severe: '{p} kPa — Severe Crew Trauma',
+  term_blast_lethal: '{p} kPa — Lethal Cabin Overpressure',
+  term_blast_catastrophic: '{p} kPa — Catastrophic Rupture',
+  term_front_blast: 'Front Reflected {p} kPa (Cabin Sealed)',
 } as const;
 
 export type I18nKey = keyof typeof EN;
@@ -798,6 +806,14 @@ const ZH: Record<I18nKey, string> = {
   term_tag_shatter: '触发碎弹!',
   term_tag_spall: '背面崩落!',
   term_fcol_src: '破片来源 (分档)',
+  term_hover_hint: '鼠标悬停在破片扇面或靶板上可查看明细，悬停扇面时展开独立破片轨迹。',
+  term_blast_verdict: '超压威力结论',
+  term_blast_none: '0 kPa — 无超压毁伤',
+  term_blast_light: '{p} kPa — 轻度震荡',
+  term_blast_severe: '{p} kPa — 严重乘员震伤',
+  term_blast_lethal: '{p} kPa — 致命舱内超压',
+  term_blast_catastrophic: '{p} kPa — 灾难性结构撕裂',
+  term_front_blast: '靶前反射超压 {p} kPa（舱内完好）',
 };
 
 const DICTS: Record<Locale, Record<I18nKey, string>> = { en: EN, zh: ZH };
