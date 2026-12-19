@@ -3,6 +3,7 @@ import {
   clamp,
   computeGeometry,
   enforceShapedChargeConstraints,
+  maxShapedChargeDepth,
   MAX_WARHEAD_LAYERS,
   toIntMm,
   toSignedIntMm,
@@ -208,7 +209,7 @@ export function renderSelectionLab(container: HTMLElement, ctx: SelectionLabCont
               <div class="insp-row"><label>${tr('lbl_body')} Ø (mm)</label><input type="number" step="1" min="4" data-sfield="body.diameter" value="${layer.body.diameter}" /></div>
               <hr class="insp-hr" />
               <div class="insp-row"><label>${tr('lbl_liner')}</label><select data-sfield="linerMaterial">${renderMatOptions(layer.linerMaterial)}</select></div>
-              <div class="insp-row"><label>${tr('lbl_depth')} (mm)</label><input type="number" step="1" min="1" max="${layer.body.length}" data-sfield="linerDepth" value="${layer.linerDepth}" /></div>
+              <div class="insp-row"><label>${tr('lbl_depth')} (mm)</label><input type="number" step="1" min="1" max="${maxShapedChargeDepth(layer.body.length)}" data-sfield="linerDepth" value="${layer.linerDepth}" /></div>
               <div class="insp-row"><label>${tr('lbl_thick')} (mm)</label><input type="number" step="1" min="1" max="${maxThick}" data-sfield="linerThickness" value="${layer.linerThickness}" /></div>
               <div class="insp-row"><label>${tr('lbl_n')}</label>
                 <input type="range" min="0.4" max="2.5" step="0.05" data-sfield="linerShape" value="${layer.linerShape}" />

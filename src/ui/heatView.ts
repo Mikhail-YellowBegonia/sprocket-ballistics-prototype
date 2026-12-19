@@ -13,6 +13,7 @@ import {
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { escapeHtml, formatMass } from './helpers';
+import { createRng, fbm2D, GLOBAL_VFX_SEED, noise2D } from './noise';
 
 export function createDefaultHeatConfig(): HeatConfig {
   return {
@@ -65,7 +66,10 @@ function drawSunken(ctx: CanvasRenderingContext2D, x: number, y: number, w: numb
   ctx.stroke();
 }
 
-/** Draws a single stroboscopic slice (JET+Slug or EFP) centered at yRow. */
+/**
+ * Draws a single stroke-free stroboscopic slice (JET+Slug, JPC, or EFP) centered at yRow,
+ * using C2-continuous noise mapped to (u, t) for fluid-like flash-X-ray silhouettes.
+ */
 function drawHeatSliceShape(
   ctx: CanvasRenderingContext2D,
   slice: HeatTimeSlice,
@@ -75,81 +79,159 @@ function drawHeatSliceShape(
   scaleX: number,
   linerColor: string,
   alpha: number,
-  highlighted: boolean,
 ): void {
   ctx.save();
   ctx.globalAlpha = alpha;
 
   const xTip = toX(slice.zTipMm);
   const xTail = toX(slice.zTailMm);
-  // Visual radial thickness scaled gently for readability
-  const rJetPx = Math.max(1.8, Math.min(12, slice.effectiveDiameterMm * 0.5 * scaleX * 1.35));
+  const tNorm = (slice.timeUs - res.tFormUs) / Math.max(10, res.tMaxUs - res.tFormUs);
+  const rJetPx = Math.max(1.8, Math.min(13, slice.effectiveDiameterMm * 0.5 * scaleX * 1.45));
 
   if (res.regime === 'efp') {
-    // Compact flared EFP slug
-    const lenPx = Math.max(8, xTail - xTip);
-    const rNose = rJetPx * 0.72;
-    const rRear = rJetPx * 1.15;
+    // Organic stroke-free EFP silhouette with C2-modulated aerodynamic skirt & nose
+    const lenPx = Math.max(10, xTail - xTip);
+    const steps = 24;
+    const upper: { x: number; y: number }[] = [];
+    const lower: { x: number; y: number }[] = [];
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps; // 0 = nose tip, 1 = rear skirt
+      const px = xTip + u * lenPx;
+      // Blunt rounded nose -> waist -> flared hollow skirt
+      const noseEnv = Math.pow(Math.sin(Math.min(1, u * 2.2) * (Math.PI / 2)), 0.55);
+      const flare = 0.85 + 0.42 * Math.pow(u, 1.7);
+      const nTop = 1 + 0.14 * fbm2D(u * 3.5, tNorm * 1.4, GLOBAL_VFX_SEED);
+      const nBot = 1 + 0.14 * fbm2D(u * 3.5 + 11.3, tNorm * 1.4, GLOBAL_VFX_SEED);
+      const rBase = rJetPx * noseEnv * flare;
+      upper.push({ x: px, y: yRow - rBase * nTop });
+      lower.push({ x: px, y: yRow + rBase * nBot });
+    }
     ctx.beginPath();
-    ctx.moveTo(xTip, yRow - rNose);
-    ctx.lineTo(xTip + lenPx * 0.65, yRow - rJetPx);
-    ctx.lineTo(xTail, yRow - rRear);
-    ctx.lineTo(xTail - lenPx * 0.14, yRow);
-    ctx.lineTo(xTail, yRow + rRear);
-    ctx.lineTo(xTip + lenPx * 0.65, yRow + rJetPx);
-    ctx.lineTo(xTip, yRow + rNose);
+    ctx.moveTo(upper[0].x, upper[0].y);
+    for (let i = 1; i < upper.length; i++) ctx.lineTo(upper[i].x, upper[i].y);
+    // Slightly concave hollow rear cavity typical of folded EFPs
+    ctx.lineTo(xTail - lenPx * 0.16, yRow);
+    for (let i = lower.length - 1; i >= 0; i--) ctx.lineTo(lower[i].x, lower[i].y);
     ctx.closePath();
     ctx.fillStyle = linerColor;
     ctx.fill();
-    ctx.strokeStyle = highlighted ? '#000000' : '#404040';
-    ctx.lineWidth = highlighted ? 1.2 : 0.8;
-    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // Rear slug (stroke-free organic club/teardrop shape)
+  if (slice.slugZMm !== null && slice.slugDiameterMm > 0) {
+    const sx = toX(slice.slugZMm);
+    const sHalfL = Math.max(4, slice.slugLengthMm * 0.5 * scaleX);
+    const sRad = Math.max(2.5, Math.min(9.5, slice.slugDiameterMm * 0.5 * scaleX));
+    const sSteps = 16;
+    const sUp: { x: number; y: number }[] = [];
+    const sLo: { x: number; y: number }[] = [];
+    for (let i = 0; i <= sSteps; i++) {
+      const u = i / sSteps;
+      const px = sx - sHalfL + u * sHalfL * 2;
+      const env = Math.sin(u * Math.PI);
+      const taper = 0.78 + 0.35 * u;
+      const jit = 1 + 0.12 * noise2D(u * 4.0, tNorm * 1.2 + 5.1);
+      const ry = sRad * Math.pow(Math.max(0, env), 0.65) * taper * jit;
+      sUp.push({ x: px, y: yRow - ry });
+      sLo.push({ x: px, y: yRow + ry });
+    }
+    ctx.beginPath();
+    ctx.moveTo(sUp[0].x, sUp[0].y);
+    for (let i = 1; i < sUp.length; i++) ctx.lineTo(sUp[i].x, sUp[i].y);
+    for (let i = sLo.length - 1; i >= 0; i--) ctx.lineTo(sLo[i].x, sLo[i].y);
+    ctx.closePath();
+    ctx.fillStyle = '#705038';
+    ctx.fill();
+  }
+
+  // Fluid stretching jet / JPC (stroke-free, C2-continuous necking ripples -> coherent particulation)
+  const spanPx = Math.max(10, xTail - xTip);
+  const isJpc = res.regime === 'jpc';
+  const brkProgress =
+    res.tBreakupUs !== null
+      ? Math.max(0, Math.min(1, (slice.timeUs - res.tFormUs) / Math.max(10, res.tBreakupUs - res.tFormUs)))
+      : 0;
+
+  if (!slice.particulated) {
+    const steps = 38;
+    const upper: { x: number; y: number }[] = [];
+    const lower: { x: number; y: number }[] = [];
+    // Necking instability deepens smoothly as t -> t_breakup
+    const neckAmp = (isJpc ? 0.16 : 0.22) + (isJpc ? 0.22 : 0.38) * Math.pow(brkProgress, 1.5);
+    const freq = isJpc ? 5.5 : 10.5;
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps; // 0 = tip, 1 = tail
+      const px = xTip + u * spanPx;
+      // Tapered fluid jet: sharp needle tip, slightly swollen mushroom tip-cap & thicker tail
+      const tipCap = u < 0.08 ? Math.pow(u / 0.08, 0.45) * 1.15 : 1.0;
+      const tailEnd = u > 0.94 ? Math.pow((1 - u) / 0.06, 0.5) : 1.0;
+      const taper = (isJpc ? 0.78 : 0.58) + (isJpc ? 0.45 : 0.68) * u;
+      const neckWave = 1 + neckAmp * fbm2D(u * freq, tNorm * 1.8, GLOBAL_VFX_SEED);
+      const yWobble = (isJpc ? 0.9 : 1.3) * brkProgress * noise2D(u * 4.5, tNorm * 1.5 + 17.3);
+      const ry = Math.max(0.75, rJetPx * taper * tipCap * tailEnd * Math.max(0.35, neckWave));
+      upper.push({ x: px, y: yRow + yWobble - ry });
+      lower.push({ x: px, y: yRow + yWobble + ry });
+    }
+    ctx.beginPath();
+    ctx.moveTo(upper[0].x, upper[0].y);
+    for (let i = 1; i < upper.length; i++) ctx.lineTo(upper[i].x, upper[i].y);
+    for (let i = lower.length - 1; i >= 0; i--) ctx.lineTo(lower[i].x, lower[i].y);
+    ctx.closePath();
+    ctx.fillStyle = linerColor;
+    ctx.fill();
   } else {
-    // Rear slug first
-    if (slice.slugZMm !== null && slice.slugDiameterMm > 0) {
-      const sx = toX(slice.slugZMm);
-      const sHalfL = Math.max(3, slice.slugLengthMm * 0.5 * scaleX);
-      const sRad = Math.max(2.5, Math.min(9, slice.slugDiameterMm * 0.5 * scaleX));
-      ctx.beginPath();
-      ctx.ellipse(sx, yRow, sHalfL, sRad, 0, 0, Math.PI * 2);
-      ctx.fillStyle = '#705038';
-      ctx.fill();
-      ctx.strokeStyle = highlighted ? '#000000' : '#404040';
-      ctx.lineWidth = highlighted ? 1 : 0.7;
-      ctx.stroke();
+    // Deterministic fixed-seed particle sequence: same particles smoothly drift apart as t increases
+    const n = Math.max(3, slice.particleCount);
+    const rng = createRng(GLOBAL_VFX_SEED ^ (n * 2654435761));
+    const weights: number[] = [];
+    let wSum = 0;
+    for (let i = 0; i < n; i++) {
+      const w = 0.65 + rng() * 0.75;
+      weights.push(w);
+      wSum += w;
     }
 
-    // Stretching jet: continuous before breakup, discrete beads after breakup
-    if (!slice.particulated) {
-      const rTip = Math.max(1.2, rJetPx * 0.55);
-      const rTail = Math.max(1.8, rJetPx * 1.2);
+    const overFrac =
+      res.tBreakupUs !== null
+        ? Math.max(0, (slice.timeUs - res.tBreakupUs) / Math.max(20, res.tBreakupUs))
+        : 0.2;
+
+    ctx.fillStyle = linerColor;
+    let uCursor = 0;
+    for (let i = 0; i < n; i++) {
+      const uSlot = weights[i] / wSum;
+      const uCenter = uCursor + uSlot * 0.5;
+      uCursor += uSlot;
+
+      const cx = xTip + uCenter * spanPx;
+      const fillFrac = Math.max(0.26, Math.min(0.84, slice.coherence * 0.76));
+      const beadHalfL = Math.max(2.0, uSlot * spanPx * fillFrac * 0.5);
+      const rBead = Math.max(
+        1.1,
+        rJetPx * (0.72 + 0.48 * uCenter) * (0.85 + 0.3 * rng()),
+      );
+      // Smooth C2 lateral drift as particles separate
+      const yDrift =
+        (isJpc ? 1.8 : 3.2) *
+        Math.min(1.2, 0.25 + overFrac) *
+        noise2D(i * 1.7 + 3.1, tNorm * 1.2);
+      const tilt = 0.12 * noise2D(i * 2.3 + 9.4, tNorm * 0.9);
+
+      ctx.save();
+      ctx.translate(cx, yRow + yDrift);
+      ctx.rotate(tilt);
       ctx.beginPath();
-      ctx.moveTo(xTip, yRow - rTip);
-      ctx.lineTo(xTail, yRow - rTail);
-      ctx.lineTo(xTail, yRow + rTail);
-      ctx.lineTo(xTip, yRow + rTip);
+      // Slightly tapered fluid droplet per particle (stroke-free)
+      ctx.moveTo(-beadHalfL, 0);
+      ctx.quadraticCurveTo(-beadHalfL * 0.3, -rBead * 1.05, beadHalfL * 0.4, -rBead * 0.85);
+      ctx.quadraticCurveTo(beadHalfL, -rBead * 0.5, beadHalfL, 0);
+      ctx.quadraticCurveTo(beadHalfL, rBead * 0.5, beadHalfL * 0.4, rBead * 0.85);
+      ctx.quadraticCurveTo(-beadHalfL * 0.3, rBead * 1.05, -beadHalfL, 0);
       ctx.closePath();
-      ctx.fillStyle = linerColor;
       ctx.fill();
-      ctx.strokeStyle = highlighted ? '#000000' : '#503018';
-      ctx.lineWidth = highlighted ? 1.1 : 0.7;
-      ctx.stroke();
-    } else {
-      const n = Math.max(5, slice.particleCount);
-      const spanPx = Math.max(10, xTail - xTip);
-      const beadLen = Math.max(2.5, (spanPx / n) * Math.max(0.28, slice.coherence * 0.72));
-      const rBead = Math.max(1.4, rJetPx * 0.9);
-      ctx.fillStyle = linerColor;
-      ctx.strokeStyle = highlighted ? '#000000' : '#503018';
-      ctx.lineWidth = highlighted ? 1 : 0.6;
-      for (let i = 0; i < n; i++) {
-        const frac = n > 1 ? i / (n - 1) : 0.5;
-        const cx = xTip + frac * spanPx;
-        ctx.beginPath();
-        ctx.ellipse(cx, yRow, beadLen * 0.5, rBead, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
+      ctx.restore();
     }
   }
 
@@ -332,13 +414,13 @@ function renderHeatStroboscopicCanvas(
     const sl = res.slices[i];
     if (sl.timeUs === res.selectedTimeUs) continue;
     const yRow = toY(sl.timeUs);
-    drawHeatSliceShape(ctx, sl, res, yRow, toX, scaleX, linerColor, 0.34, false);
+    drawHeatSliceShape(ctx, sl, res, yRow, toX, scaleX, linerColor, 0.34);
     drawnTimeLabels.push({ tUs: sl.timeUs, y: yRow, selected: false });
   }
 
   // Draw selected slice opaque on top
   if (res.selectedSlice) {
-    drawHeatSliceShape(ctx, res.selectedSlice, res, ySel, toX, scaleX, linerColor, 1.0, true);
+    drawHeatSliceShape(ctx, res.selectedSlice, res, ySel, toX, scaleX, linerColor, 1.0);
     drawnTimeLabels.push({ tUs: res.selectedSlice.timeUs, y: ySel, selected: true });
   }
 
@@ -613,7 +695,11 @@ export function renderHeatSubView(
         )}</div>`;
       } else {
         const regimeStr =
-          res.regime === 'efp' ? tr('sim_heat_regime_efp') : tr('sim_heat_regime_jet');
+          res.regime === 'efp'
+            ? tr('sim_heat_regime_efp')
+            : res.regime === 'jpc'
+              ? tr('sim_heat_regime_jpc')
+              : tr('sim_heat_regime_jet');
         const brkStr = res.tBreakupUs !== null ? `${res.tBreakupUs} µs` : tr('sim_heat_no_breakup');
         metricsEl.innerHTML = `
           <div class="summary-item"><span>${tr('sim_heat_out_regime')}</span><span class="summary-val">${regimeStr}</span></div>

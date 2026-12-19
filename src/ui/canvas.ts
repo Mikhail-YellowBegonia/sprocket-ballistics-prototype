@@ -362,6 +362,30 @@ function drawShapedChargeLayer(
   if (linerOuterCurve.length < 2) return;
 
   ctx.save();
+  const isTruncatedOpen = linerInnerCurve.length >= 2 && linerInnerCurve[0].r > 0.25;
+  if (isTruncatedOpen) {
+    // Open-apex truncated liner: draw upper and lower walls as two clean separate bands
+    for (const sign of [1, -1] as const) {
+      ctx.beginPath();
+      ctx.moveTo(toX(linerOuterCurve[0].z), toY(sign * linerOuterCurve[0].r));
+      for (let i = 1; i < linerOuterCurve.length; i++) {
+        ctx.lineTo(toX(linerOuterCurve[i].z), toY(sign * linerOuterCurve[i].r));
+      }
+      for (let i = linerInnerCurve.length - 1; i >= 0; i--) {
+        ctx.lineTo(toX(linerInnerCurve[i].z), toY(sign * linerInnerCurve[i].r));
+      }
+      ctx.closePath();
+      ctx.fillStyle = linerFill;
+      ctx.fill();
+      ctx.strokeStyle = OUTLINE_COLOR;
+      ctx.lineWidth = 1;
+      if (dashed) ctx.setLineDash([4, 3]);
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
   ctx.beginPath();
   if (linerInnerCurve.length >= 2) {
     ctx.moveTo(toX(linerOuterCurve[0].z), toY(linerOuterCurve[0].r));

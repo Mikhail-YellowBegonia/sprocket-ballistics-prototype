@@ -2,6 +2,7 @@ import { t, type I18nKey, type Locale } from '../i18n';
 import {
   computeGeometry,
   enforceShapedChargeConstraints,
+  maxShapedChargeDepth,
   MAX_WARHEAD_LAYERS,
   toIntMm,
   toSignedIntMm,
@@ -394,7 +395,7 @@ export function mountApp(root: HTMLElement): void {
               <span class="g-lbl">${tr('lbl_liner')}:</span>
               <select data-lfield="linerMaterial">${renderMaterialOptions(layer.linerMaterial)}</select>
               <span class="g-lbl">${tr('lbl_depth')}:</span>
-              <input class="num-xs" type="number" step="1" min="1" max="${layer.body.length}" data-lfield="linerDepth" value="${layer.linerDepth}" title="Liner Depth (1..Body L)" />
+              <input class="num-xs" type="number" step="1" min="1" max="${maxShapedChargeDepth(layer.body.length)}" data-lfield="linerDepth" value="${layer.linerDepth}" title="Liner Depth (1..${maxShapedChargeDepth(layer.body.length)} mm, truncated if > Body L)" />
               <span class="g-lbl">${tr('lbl_thick')}:</span>
               <input class="num-xs" type="number" step="1" min="1" max="${maxThick}" data-lfield="linerThickness" value="${layer.linerThickness}" title="Liner Thickness (1..${maxThick} mm)" />
               <span class="g-lbl">${tr('lbl_n')}:</span>

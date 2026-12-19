@@ -106,10 +106,14 @@ export function toSignedIntMm(value: number): number {
   return Math.round(value);
 }
 
+export function maxShapedChargeDepth(bodyLength: number): number {
+  return Math.max(1, Math.round(toIntMm(bodyLength, 1) * 1.6));
+}
+
 /**
  * Strictly enforces all geometric invariants on a ShapedChargeLayer in-place:
  * - body.length >= 1, body.diameter >= 4
- * - 1 <= linerDepth <= body.length
+ * - 1 <= linerDepth <= round(1.6 * body.length) (truncated cleanly at charge rear if > body.length)
  * - 1 <= linerThickness <= max(1, min(20, floor(body.diameter / 4)))
  * - 0.4 <= linerShape <= 2.5
  */
@@ -120,7 +124,7 @@ export function enforceShapedChargeConstraints(layer: ShapedChargeLayer): void {
   layer.body.length = toIntMm(layer.body.length, 1);
   layer.body.diameter = toIntMm(layer.body.diameter, 4);
 
-  layer.linerDepth = Math.round(clamp(layer.linerDepth, 1, layer.body.length));
+  layer.linerDepth = Math.round(clamp(layer.linerDepth, 1, maxShapedChargeDepth(layer.body.length)));
   const maxThick = Math.max(1, Math.min(20, Math.floor(layer.body.diameter / 4)));
   layer.linerThickness = Math.round(clamp(layer.linerThickness, 1, maxThick));
   layer.linerShape = clamp(layer.linerShape, 0.4, 2.5);
@@ -251,14 +255,15 @@ export function sampleShapedCharge(
   const diam = toIntMm(layer.body.diameter, 4);
   const R = diam / 2;
 
-  const depth = Math.round(clamp(layer.linerDepth, 1, bodyL));
+  const depth = Math.round(clamp(layer.linerDepth, 1, maxShapedChargeDepth(bodyL)));
   const maxThick = Math.max(1, Math.min(20, Math.floor(diam / 4)));
   const thickness = Math.round(clamp(layer.linerThickness, 1, maxThick));
   const n = clamp(layer.linerShape, 0.4, 2.5);
 
   const z1 = z0 + tailL;
   const zMouth = z1 + bodyL;
-  const zApex = zMouth - depth;
+  const zApexVirtual = zMouth - depth;
+  const zApex = Math.max(z1, zApexVirtual); // truncate cleanly at charge body rear if depth > bodyL
 
   // Charge profile (Tail + Body, flat front)
   const chargeProfile: ProfilePoint[] = [{ z: z0, r: 0 }];
@@ -273,20 +278,40 @@ export function sampleShapedCharge(
   chargeProfile.push({ z: zMouth, r: 0 });
 
   // Superellipse outer liner curve: r(u) = R * (1 - (1 - u)^n)^(1/n), u in [0, 1]
-  const linerOuterCurve: ProfilePoint[] = [];
+  // Sampled along virtual [zApexVirtual, zMouth] and clipped cleanly to z >= zApex (truncated trumpet support)
+  const rawOuter: ProfilePoint[] = [];
   for (let i = 0; i <= steps; i++) {
     const u = i / steps;
-    const z = zApex + u * depth;
+    const z = zApexVirtual + u * depth;
     const r =
       i === 0 ? 0 : i === steps ? R : R * Math.pow(Math.max(0, 1 - Math.pow(1 - u, n)), 1 / n);
-    linerOuterCurve.push({ z, r });
+    rawOuter.push({ z, r });
   }
+
+  const clipCurveMinZ = (pts: ProfilePoint[], minZ: number): ProfilePoint[] => {
+    const out: ProfilePoint[] = [];
+    for (let i = 0; i < pts.length; i++) {
+      const curr = pts[i];
+      if (i > 0) {
+        const prev = pts[i - 1];
+        if ((prev.z < minZ && curr.z >= minZ) || (prev.z >= minZ && curr.z < minZ)) {
+          const denom = curr.z - prev.z;
+          const frac = Math.abs(denom) > 1e-9 ? (minZ - prev.z) / denom : 0;
+          out.push({ z: minZ, r: Math.max(0, prev.r + frac * (curr.r - prev.r)) });
+        }
+      }
+      if (curr.z >= minZ) out.push(curr);
+    }
+    return out;
+  };
+
+  const linerOuterCurve = zApex > zApexVirtual ? clipCurveMinZ(rawOuter, zApex) : rawOuter;
 
   // Compute normal-offset inner points pointing into the cone (+z, -r)
   const rawInner: ProfilePoint[] = [];
-  for (let i = 0; i <= steps; i++) {
+  for (let i = 0; i < linerOuterCurve.length; i++) {
     const prev = linerOuterCurve[Math.max(0, i - 1)];
-    const next = linerOuterCurve[Math.min(steps, i + 1)];
+    const next = linerOuterCurve[Math.min(linerOuterCurve.length - 1, i + 1)];
     const dz = next.z - prev.z;
     const dr = next.r - prev.r;
     const len = Math.hypot(dz, dr);
@@ -313,12 +338,13 @@ export function sampleShapedCharge(
     if (curr.r >= 0) clippedR.push(curr);
   }
 
-  // Clip to { z <= zMouth }
+  // Clip to { z >= zApex } and { z <= zMouth }
+  const clippedMinZ = clipCurveMinZ(clippedR, zApex);
   const linerInnerCurve: ProfilePoint[] = [];
-  for (let i = 0; i < clippedR.length; i++) {
-    const curr = clippedR[i];
+  for (let i = 0; i < clippedMinZ.length; i++) {
+    const curr = clippedMinZ[i];
     if (i > 0) {
-      const prev = clippedR[i - 1];
+      const prev = clippedMinZ[i - 1];
       if ((prev.z <= zMouth && curr.z > zMouth) || (prev.z > zMouth && curr.z <= zMouth)) {
         const denom = curr.z - prev.z;
         const frac = Math.abs(denom) > 1e-9 ? (zMouth - prev.z) / denom : 0;

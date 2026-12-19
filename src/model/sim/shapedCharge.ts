@@ -35,9 +35,11 @@ export interface HeatTimeSlice {
   slugDiameterMm: number;
 }
 
+export type ShapedChargeRegime = 'jet' | 'jpc' | 'efp';
+
 /** Transposed Virtual KE Penetrator contract passed to Spoke 4 (KE Penetration). */
 export interface VirtualKePenetrator {
-  regime: 'jet' | 'efp';
+  regime: ShapedChargeRegime;
   timeUs: number;
   lengthMm: number;
   diameterMm: number;
@@ -56,7 +58,7 @@ export interface HeatTransposerResult {
     | 'err_heat_tandem_not_impl'
     | 'err_heat_invalid_mat'
     | 'err_sim_l1_blocked';
-  regime: 'jet' | 'efp';
+  regime: ShapedChargeRegime;
   layerName: string;
   linerMaterialName: string;
   chargeMaterialName: string;
@@ -251,7 +253,8 @@ export function simulateShapedCharge(
       : Math.min(82, geomHalfAngleDeg + (nShape - 1) * 24);
   const alphaRad = (effHalfAngleDeg * Math.PI) / 180;
 
-  const regime: 'jet' | 'efp' = effHalfAngleDeg >= 58 ? 'efp' : 'jet';
+  const regime: ShapedChargeRegime =
+    effHalfAngleDeg >= 64 ? 'efp' : effHalfAngleDeg >= 48 ? 'jpc' : 'jet';
 
   // Gurney collapse kinematics
   const detVelKmS = chargeMat.detonationVelocity;
@@ -261,8 +264,9 @@ export function simulateShapedCharge(
     Math.min(3.8, gurneyKmS / Math.sqrt(1 / Math.max(0.15, cmRatio) + 0.5)),
   );
 
-  // Formation time t_form (us), rounded up to step T = 5 us
-  const rawFormUs = H / detVelKmS + R / collapseKmS;
+  // Formation time t_form (us), rounded up to step T = 5 us (use actual clipped liner span)
+  const actualLinerSpanMm = Math.max(1, sc.zMouth - sc.zApex);
+  const rawFormUs = actualLinerSpanMm / detVelKmS + R / collapseKmS;
   const tFormUs = Math.max(15, ceilToStep(rawFormUs, HEAT_TIME_STEP_US));
 
   let jetMassKg = 0;
@@ -301,6 +305,25 @@ export function simulateShapedCharge(
       Math.min(185, 26 + 1.85 * duct * Math.pow(thick / 2, 0.35) * Math.pow(D / 75, 0.5)),
     );
     tBreakupUs = ceilToStep(tFormUs + stretchDuration, HEAT_TIME_STEP_US);
+  } else if (regime === 'jpc') {
+    // JPC / Hemispherical thick stretching rod: high liner mass share, mild velocity gradient, late breakup
+    jetMassKg = linerMassKg * 0.62;
+    slugMassKg = linerMassKg * 0.22;
+
+    jetTipKmS = Math.max(2.6, Math.min(5.2, collapseKmS * 1.65));
+    jetTailKmS = Math.max(1.4, Math.min(jetTipKmS * 0.68, jetTipKmS * 0.54));
+    // Moderate velocity: include 50% of warhead velocity
+    jetEffVelMs = (0.55 * jetTipKmS + 0.45 * jetTailKmS) * 1000 + 0.5 * cfg.warheadVelocityMs;
+
+    slugRelKmS = Math.max(0.6, Math.min(1.5, collapseKmS * 0.48));
+    slugEffVelMs = slugRelKmS * 1000 + cfg.warheadVelocityMs;
+
+    const duct = Math.max(2, linerMat.ductility);
+    const stretchDuration = Math.max(
+      65,
+      Math.min(230, 52 + 2.4 * duct * Math.pow(thick / 2, 0.35) * Math.pow(D / 75, 0.5)),
+    );
+    tBreakupUs = ceilToStep(tFormUs + stretchDuration, HEAT_TIME_STEP_US);
   } else {
     // EFP regime: compact high-speed folded slug, no breakup, warhead velocity included
     jetMassKg = linerMassKg * 0.85;
@@ -316,7 +339,7 @@ export function simulateShapedCharge(
 
   // Time window [tFormUs, tMaxUs]
   const rawMaxUs =
-    regime === 'jet' && tBreakupUs !== null
+    regime !== 'efp' && tBreakupUs !== null
       ? Math.max(tFormUs + 120, tBreakupUs * 1.45)
       : tFormUs + 160;
   const tMaxUs = Math.min(360, ceilToStep(rawMaxUs, HEAT_TIME_STEP_US));
@@ -326,14 +349,14 @@ export function simulateShapedCharge(
   );
 
   // Virtual origin inside liner cone
-  const zOrigin = sc.zApex + 0.35 * H;
+  const zOrigin = sc.zApex + 0.35 * actualLinerSpanMm;
   const jetVolMm3 = (jetMassKg / linerMat.density) * 1e6;
   const slugVolMm3 = slugMassKg > 0 ? (slugMassKg / linerMat.density) * 1e6 : 0;
 
-  // Precompute breakup length & diameter for jet particulation
+  // Precompute breakup length & diameter for jet/JPC particulation
   let breakupSpanMm = 0;
   let breakupDiamMm = 2;
-  if (regime === 'jet' && tBreakupUs !== null) {
+  if (regime !== 'efp' && tBreakupUs !== null) {
     const dtB = Math.max(1, tBreakupUs - tFormUs * 0.45);
     breakupSpanMm = Math.max(8, (jetTipKmS - jetTailKmS) * dtB);
     breakupDiamMm = Math.max(0.8, Math.sqrt((4 * jetVolMm3) / (Math.PI * breakupSpanMm)));
@@ -344,7 +367,7 @@ export function simulateShapedCharge(
   for (let tUs = tFormUs; tUs <= tMaxUs; tUs += HEAT_TIME_STEP_US) {
     const dt = Math.max(1, tUs - tFormUs * 0.45);
 
-    if (regime === 'jet') {
+    if (regime !== 'efp') {
       const zTipMm = zOrigin + jetTipKmS * dt;
       const zTailMm = zOrigin + jetTailKmS * dt;
       const spanLengthMm = Math.max(6, zTipMm - zTailMm);
@@ -357,14 +380,20 @@ export function simulateShapedCharge(
 
       if (particulated && tBreakupUs !== null) {
         const overRatio = (tUs - tBreakupUs) / Math.max(20, tBreakupUs);
-        coherence = Math.max(0.22, Math.exp(-0.65 * overRatio));
+        const decayRate = regime === 'jpc' ? 0.35 : 0.65;
+        coherence = Math.max(0.25, Math.exp(-decayRate * overRatio));
         effectiveLengthMm = breakupSpanMm * coherence;
         effectiveDiameterMm = breakupDiamMm;
-        particleCount = Math.max(6, Math.min(18, Math.round(breakupSpanMm / (3.4 * breakupDiamMm))));
+        const maxChunks = regime === 'jpc' ? 6 : 18;
+        const minChunks = regime === 'jpc' ? 3 : 6;
+        particleCount = Math.max(
+          minChunks,
+          Math.min(maxChunks, Math.round(breakupSpanMm / (3.4 * breakupDiamMm))),
+        );
       }
 
       const slugZMm = zOrigin + slugRelKmS * dt;
-      const slugLengthMm = Math.max(6, H * 0.38);
+      const slugLengthMm = Math.max(6, actualLinerSpanMm * (regime === 'jpc' ? 0.28 : 0.38));
       const slugDiameterMm =
         slugVolMm3 > 0 ? Math.max(2, Math.sqrt((4 * slugVolMm3) / (Math.PI * slugLengthMm))) : 0;
 
