@@ -2,8 +2,9 @@ export type Locale = 'en' | 'zh';
 
 const EN = {
   app_title: 'Gunwright — Parametric Ammunition Designer',
-  mode_form: 'Form Mode',
-  mode_lab: 'Selection Lab (CAD)',
+  mode_form: 'Form Backend',
+  mode_form_tip: 'Legacy Form Mode (Material Pool, Belt Editor & full raw tables)',
+  mode_lab: 'Design (CAD)',
   mode_sim: 'Simulation',
   lab_outliner: 'Outliner',
   lab_inspector: 'Inspector',
@@ -405,14 +406,17 @@ const EN = {
   term_blast_lethal: '{p} kPa — Lethal Cabin Overpressure',
   term_blast_catastrophic: '{p} kPa — Catastrophic Rupture',
   term_front_blast: 'Front Reflected {p} kPa (Cabin Sealed)',
+  sim_pipe_from_ballistics: 'Pipe from Ballistics @ {r}m ({v} m/s)',
+  term_pipe_range: 'Pipe Range (from Ballistics)',
 } as const;
 
 export type I18nKey = keyof typeof EN;
 
 const ZH: Record<I18nKey, string> = {
   app_title: 'Gunwright — 参数化弹药设计器',
-  mode_form: '表单模式',
-  mode_lab: '选择交互预演 (CAD)',
+  mode_form: '表单后台',
+  mode_form_tip: '后台表单模式（含材料池编辑、弹链编辑器与完整原始表格）',
+  mode_lab: '弹药设计 (CAD)',
   mode_sim: '性能模拟',
   lab_outliner: '大纲',
   lab_inspector: '属性检查器',
@@ -814,6 +818,8 @@ const ZH: Record<I18nKey, string> = {
   term_blast_lethal: '{p} kPa — 致命舱内超压',
   term_blast_catastrophic: '{p} kPa — 灾难性结构撕裂',
   term_front_blast: '靶前反射超压 {p} kPa（舱内完好）',
+  sim_pipe_from_ballistics: '联动弹道存速 @ {r}m ({v} m/s)',
+  term_pipe_range: '交战距离（联动弹道存速）',
 };
 
 const DICTS: Record<Locale, Record<I18nKey, string>> = { en: EN, zh: ZH };

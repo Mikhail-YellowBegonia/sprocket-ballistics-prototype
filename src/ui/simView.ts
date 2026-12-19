@@ -28,6 +28,12 @@ export interface SimViewState {
   subTab: SimSubTab;
   gun: GunConfig;
   ext: ExternalConfig;
+  /** Shared engagement range (m) piped from Ballistics -> HEAT & Terminal Effects */
+  targetRangeM: number;
+  /** Whether impact/warhead velocity is piped live from Ballistics */
+  pipeFromBallistics: boolean;
+  /** Tracks last round ID to auto-configure sourceMode & fuzeMode on round switch */
+  lastSyncedRoundId: string | null;
   heat: HeatConfig;
   term: TerminalEffectsConfig;
 }
@@ -43,9 +49,38 @@ export function createSimViewState(): SimViewState {
     ext: {
       maxRangeM: 2000,
     },
+    targetRangeM: 500,
+    pipeFromBallistics: true,
+    lastSyncedRoundId: null,
     heat: createDefaultHeatConfig(),
     term: createDefaultTerminalConfig(),
   };
+}
+
+/** Linearly interpolates flight velocity (m/s) at arbitrary horizontal rangeM from External Ballistics. */
+function sampleFlightVelocityAtRange(
+  ib: InternalBallisticsResult,
+  eb: ExternalBallisticsResult,
+  rangeM: number,
+): number {
+  if (!ib.valid) return 272;
+  if (rangeM <= 0.5 || !eb.valid || eb.flightSamples.length === 0) {
+    return Math.max(10, ib.muzzleVelocityMs);
+  }
+  const pts = eb.flightSamples;
+  if (rangeM >= pts[pts.length - 1].xM) {
+    return Math.max(10, pts[pts.length - 1].vMs);
+  }
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    if (rangeM >= a.xM && rangeM <= b.xM) {
+      const span = Math.max(1e-6, b.xM - a.xM);
+      const frac = (rangeM - a.xM) / span;
+      return Math.max(10, a.vMs + frac * (b.vMs - a.vMs));
+    }
+  }
+  return Math.max(10, ib.muzzleVelocityMs);
 }
 
 export interface SimViewContext {
@@ -719,8 +754,35 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
   const mass: MassProperties = computeMassProperties(ctx.design, geom, matMap);
   ctx.sim.gun = clampGunConfig(ctx.sim.gun);
   ctx.sim.ext = clampExternalConfig(ctx.sim.ext);
+  ctx.sim.targetRangeM = Math.max(0, Math.min(ctx.sim.ext.maxRangeM, Math.round(ctx.sim.targetRangeM || 0)));
   const gun = ctx.sim.gun;
   const extCfg = ctx.sim.ext;
+
+  // Auto-configure Terminal sourceMode & fuzeMode when active round changes
+  if (ctx.sim.lastSyncedRoundId !== ctx.design.id) {
+    ctx.sim.lastSyncedRoundId = ctx.design.id;
+    const hasShapedCharge = geom.warheadLayers.some((w) => w.kind === 'shaped_charge');
+    ctx.sim.term.sourceMode = hasShapedCharge ? 'heat_transposed' : 'kinetic';
+    if (hasShapedCharge) {
+      ctx.sim.term.fuzeMode = 'impact';
+    } else if (ctx.design.traits.fuze === 'base_delay') {
+      ctx.sim.term.fuzeMode = 'base_delay';
+    } else if (ctx.design.traits.fuze === 'none') {
+      ctx.sim.term.fuzeMode = 'none';
+    } else {
+      ctx.sim.term.fuzeMode = 'impact';
+    }
+    ctx.sim.pipeFromBallistics = true;
+  }
+
+  // Run Stage 1 (Ballistics) up front so Stage 2 (HEAT) & Stage 3 (Terminal) can pipe live velocity
+  const ibPipe = simulateInternalBallistics(ctx.design, geom, mass, matMap, gun);
+  const ebPipe = simulateExternalBallistics(ctx.design, geom, mass, matMap, ibPipe, extCfg);
+  const pipedVelMs = Math.round(sampleFlightVelocityAtRange(ibPipe, ebPipe, ctx.sim.targetRangeM));
+  if (ctx.sim.pipeFromBallistics) {
+    ctx.sim.heat.warheadVelocityMs = pipedVelMs;
+    ctx.sim.term.impactVelocityMs = Math.max(50, pipedVelMs);
+  }
 
   const barrelMm = Math.round(gun.barrelCalibers * geom.summary.warheadMaxDiameter);
   const activeTab = ctx.sim.subTab;
@@ -756,16 +818,20 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       mass,
       matMap,
       heat: ctx.sim.heat,
+      pipedRangeM: ctx.sim.targetRangeM,
+      pipedVelMs,
+      pipeEnabled: ctx.sim.pipeFromBallistics,
+      onTogglePipe: (en) => {
+        ctx.sim.pipeFromBallistics = en;
+        if (en) ctx.sim.heat.warheadVelocityMs = pipedVelMs;
+      },
     });
     return;
   }
 
   if (activeTab === 'terminal') {
-    const ibRef = simulateInternalBallistics(ctx.design, geom, mass, matMap, gun);
-    const ebRef = simulateExternalBallistics(ctx.design, geom, mass, matMap, ibRef, extCfg);
-    const v0 = ibRef.valid ? Math.max(50, ibRef.muzzleVelocityMs) : 850;
-    const row1k = ebRef.valid ? ebRef.rangeTable.find((r) => r.rangeM === 1000) : undefined;
-    const v1k = row1k ? row1k.vMs : v0 * 0.8;
+    const sampleVelAt = (rangeM: number) =>
+      Math.round(sampleFlightVelocityAtRange(ibPipe, ebPipe, rangeM));
 
     renderTerminalSubView(bodyEl, {
       locale: ctx.locale,
@@ -776,8 +842,26 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       matMap,
       term: ctx.sim.term,
       heat: ctx.sim.heat,
-      ballisticsV0Ms: v0,
-      ballisticsV1000Ms: v1k,
+      maxRangeM: extCfg.maxRangeM,
+      targetRangeM: ctx.sim.targetRangeM,
+      pipeEnabled: ctx.sim.pipeFromBallistics,
+      sampleVelAtRange: sampleVelAt,
+      onRangeChange: (r) => {
+        ctx.sim.targetRangeM = r;
+        if (ctx.sim.pipeFromBallistics) {
+          const v = sampleVelAt(r);
+          ctx.sim.heat.warheadVelocityMs = v;
+          ctx.sim.term.impactVelocityMs = Math.max(50, v);
+        }
+      },
+      onTogglePipe: (en) => {
+        ctx.sim.pipeFromBallistics = en;
+        if (en) {
+          const v = sampleVelAt(ctx.sim.targetRangeM);
+          ctx.sim.heat.warheadVelocityMs = v;
+          ctx.sim.term.impactVelocityMs = Math.max(50, v);
+        }
+      },
     });
     return;
   }

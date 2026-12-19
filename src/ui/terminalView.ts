@@ -960,8 +960,12 @@ export function renderTerminalSubView(
     matMap: Map<string, Material>;
     term: TerminalEffectsConfig;
     heat: HeatConfig;
-    ballisticsV0Ms: number;
-    ballisticsV1000Ms: number;
+    maxRangeM: number;
+    targetRangeM: number;
+    pipeEnabled: boolean;
+    sampleVelAtRange: (rangeM: number) => number;
+    onRangeChange: (rangeM: number) => void;
+    onTogglePipe: (enabled: boolean) => void;
   },
 ): void {
   const tr = (key: I18nKey, params?: Record<string, string | number>) =>
@@ -1012,10 +1016,15 @@ export function renderTerminalSubView(
               <label id="term-vel-row" style="${opts.term.sourceMode === 'heat_transposed' ? 'display:none;' : ''}">${tr('ke_impact_vel')}
                 <span class="sim-input-unit">
                   <input id="term-vel-inp" type="number" step="10" min="50" max="3000" value="${opts.term.impactVelocityMs}" /> m/s
-                  <button id="term-btn-v0" class="small-btn">0m (${Math.round(opts.ballisticsV0Ms)})</button>
-                  <button id="term-btn-v1k" class="small-btn">1km (${Math.round(opts.ballisticsV1000Ms)})</button>
                 </span>
               </label>
+              <label style="font-size: 11px; color: #0a246a;">
+                <span><input id="term-pipe-chk" type="checkbox" ${opts.pipeEnabled ? 'checked' : ''} /> ${tr('term_pipe_range')}</span>
+                <span class="sim-input-unit">
+                  <input id="term-range-num" type="number" step="50" min="0" max="${opts.maxRangeM}" value="${opts.targetRangeM}" /> m
+                </span>
+              </label>
+              <input id="term-range-rng" type="range" step="50" min="0" max="${opts.maxRangeM}" value="${opts.targetRangeM}" style="width: 100%;" />
             </div>
           </fieldset>
 
@@ -1223,22 +1232,54 @@ export function renderTerminalSubView(
   });
 
   const velInp = container.querySelector<HTMLInputElement>('#term-vel-inp');
+  const pipeChk = container.querySelector<HTMLInputElement>('#term-pipe-chk');
+  const rangeNum = container.querySelector<HTMLInputElement>('#term-range-num');
+  const rangeRng = container.querySelector<HTMLInputElement>('#term-range-rng');
+
+  const applyRange = (rawM: number) => {
+    const r = Math.max(0, Math.min(opts.maxRangeM, Math.round(rawM || 0)));
+    opts.targetRangeM = r;
+    if (rangeNum) rangeNum.value = String(r);
+    if (rangeRng) rangeRng.value = String(r);
+    if (pipeChk && !pipeChk.checked) {
+      pipeChk.checked = true;
+      opts.pipeEnabled = true;
+      opts.onTogglePipe(true);
+    }
+    opts.onRangeChange(r);
+    const v = opts.sampleVelAtRange(r);
+    opts.heat.warheadVelocityMs = v;
+    opts.term.impactVelocityMs = Math.max(50, v);
+    if (velInp) velInp.value = String(opts.term.impactVelocityMs);
+    evaluateAndDraw();
+  };
+
+  rangeRng?.addEventListener('input', () => applyRange(parseInt(rangeRng.value, 10)));
+  rangeNum?.addEventListener('change', () => applyRange(parseInt(rangeNum.value, 10)));
+
+  pipeChk?.addEventListener('change', () => {
+    opts.pipeEnabled = pipeChk.checked;
+    opts.onTogglePipe(pipeChk.checked);
+    if (pipeChk.checked) {
+      const v = opts.sampleVelAtRange(opts.targetRangeM);
+      opts.heat.warheadVelocityMs = v;
+      opts.term.impactVelocityMs = Math.max(50, v);
+      if (velInp) velInp.value = String(opts.term.impactVelocityMs);
+    }
+    evaluateAndDraw();
+  });
+
   velInp?.addEventListener('input', () => {
     const v = parseInt(velInp.value, 10);
     if (Number.isFinite(v)) {
       opts.term.impactVelocityMs = Math.max(50, Math.min(3000, v));
+      if (pipeChk && pipeChk.checked) {
+        pipeChk.checked = false;
+        opts.pipeEnabled = false;
+        opts.onTogglePipe(false);
+      }
       evaluateAndDraw();
     }
-  });
-  container.querySelector('#term-btn-v0')?.addEventListener('click', () => {
-    opts.term.impactVelocityMs = Math.max(50, Math.round(opts.ballisticsV0Ms));
-    if (velInp) velInp.value = String(opts.term.impactVelocityMs);
-    evaluateAndDraw();
-  });
-  container.querySelector('#term-btn-v1k')?.addEventListener('click', () => {
-    opts.term.impactVelocityMs = Math.max(50, Math.round(opts.ballisticsV1000Ms));
-    if (velInp) velInp.value = String(opts.term.impactVelocityMs);
-    evaluateAndDraw();
   });
 
   container.querySelector<HTMLSelectElement>('#term-armor-preset')?.addEventListener('change', (e) => {

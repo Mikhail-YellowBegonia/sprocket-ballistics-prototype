@@ -224,7 +224,7 @@ export function mountApp(root: HTMLElement): void {
 
   const state: AppState = {
     locale: 'en',
-    mode: 'form',
+    mode: 'lab',
     library: initialLibrary,
     activeRoundId: initialLibrary[0].id, // 73mm PG-9V HEAT-FS
     belt: {
@@ -428,11 +428,11 @@ export function mountApp(root: HTMLElement): void {
       <div class="win-bar">
         <span>${tr('app_title')}</span>
         <div class="mode-tabs">
-          <button id="btn-mode-form" class="mode-tab ${state.mode === 'form' ? 'active' : ''}">${tr('mode_form')}</button>
           <button id="btn-mode-lab" class="mode-tab ${state.mode === 'lab' ? 'active' : ''}">${tr('mode_lab')}</button>
           <button id="btn-mode-sim" class="mode-tab ${state.mode === 'sim' ? 'active' : ''}">${tr('mode_sim')}</button>
         </div>
         <span class="spacer"></span>
+        <button id="btn-mode-form" class="small-btn ${state.mode === 'form' ? 'active' : ''}" title="${tr('mode_form_tip')}">${tr('mode_form')}</button>
         <button id="btn-lang" class="small-btn">${tr('btn_lang')}</button>
       </div>
 

@@ -609,6 +609,10 @@ export function renderHeatSubView(
     mass: MassProperties;
     matMap: Map<string, Material>;
     heat: HeatConfig;
+    pipedRangeM: number;
+    pipedVelMs: number;
+    pipeEnabled: boolean;
+    onTogglePipe: (enabled: boolean) => void;
   },
 ): void {
   const tr = (key: I18nKey, params?: Record<string, string | number>) =>
@@ -637,6 +641,9 @@ export function renderHeatSubView(
                 <input id="sim-heat-vwh" type="number" step="10" min="0" max="2500" value="${opts.heat.warheadVelocityMs}" /> m/s
                 <span id="sim-heat-mach" class="sim-hint-val">(M${(opts.heat.warheadVelocityMs / 340.3).toFixed(2)})</span>
               </span>
+            </label>
+            <label style="font-size: 11px; color: #0a246a;">
+              <span><input id="sim-heat-pipe" type="checkbox" ${opts.pipeEnabled ? 'checked' : ''} /> ${tr('sim_pipe_from_ballistics', { r: opts.pipedRangeM, v: opts.pipedVelMs })}</span>
             </label>
           </div>
           <div class="sim-note">${tr('sim_heat_note')}</div>
@@ -759,16 +766,29 @@ export function renderHeatSubView(
   });
 
   const vwhInp = container.querySelector<HTMLInputElement>('#sim-heat-vwh');
+  const pipeChk = container.querySelector<HTMLInputElement>('#sim-heat-pipe');
   vwhInp?.addEventListener('input', () => {
     const v = parseInt(vwhInp.value, 10);
     if (Number.isFinite(v)) {
       opts.heat.warheadVelocityMs = Math.max(0, Math.min(2500, v));
+      if (pipeChk && pipeChk.checked) {
+        pipeChk.checked = false;
+        opts.onTogglePipe(false);
+      }
       updateHeat();
     }
   });
   vwhInp?.addEventListener('change', () => {
     opts.heat = clampHeatConfig(opts.heat);
     vwhInp.value = String(opts.heat.warheadVelocityMs);
+    updateHeat();
+  });
+  pipeChk?.addEventListener('change', () => {
+    opts.onTogglePipe(pipeChk.checked);
+    if (pipeChk.checked && vwhInp) {
+      opts.heat.warheadVelocityMs = opts.pipedVelMs;
+      vwhInp.value = String(opts.pipedVelMs);
+    }
     updateHeat();
   });
 
