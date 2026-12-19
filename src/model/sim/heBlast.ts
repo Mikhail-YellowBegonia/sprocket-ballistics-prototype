@@ -94,7 +94,7 @@ export function clampHeConfig(cfg: HeConfig): HeConfig {
 /**
  * Kinney-Graham free-air incident blast overpressure P_so (kPa) vs scaled distance Z (m/kg^(1/3)).
  */
-function incidentOverpressureKPa(z: number): number {
+export function incidentOverpressureKPa(z: number): number {
   const Z = Math.max(0.08, z);
   const num = 808 * (1 + Math.pow(Z / 4.5, 2));
   const den =
@@ -105,7 +105,7 @@ function incidentOverpressureKPa(z: number): number {
 }
 
 /** Rankine-Hugoniot normal reflected overpressure P_r (kPa) at a rigid solid wall. */
-function reflectedOverpressureKPa(pSo: number): number {
+export function reflectedOverpressureKPa(pSo: number): number {
   return 2 * pSo * ((7 * P0_KPA + 4 * pSo) / (7 * P0_KPA + pSo));
 }
 
@@ -127,7 +127,7 @@ function findOverpressureRadiusM(tntKg: number, targetKPa: number): number {
  * Simplified compact-chunk (L/D ~ 1) RHA penetration (mm) for fragments,
  * accounting for blunt-body aerodynamic deceleration over distance distM.
  */
-function fragmentRhaPenMm(
+export function fragmentRhaPenMm(
   massG: number,
   v0Ms: number,
   densityGcm3: number,

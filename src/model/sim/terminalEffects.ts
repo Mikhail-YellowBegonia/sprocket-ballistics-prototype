@@ -2,6 +2,9 @@ import type { ComputedGeometry } from '../geometry';
 import type { MassProperties } from '../mass';
 import type { AmmoDesign, Material } from '../types';
 import {
+  fragmentRhaPenMm,
+  incidentOverpressureKPa,
+  reflectedOverpressureKPa,
   simulateHeBlast,
   type FragmentGroup,
   type HeBlastResult,
@@ -66,12 +69,22 @@ export type FuzeDetonationLocation =
   | 'inside_spalled_rear'
   | 'inside_vented_out';
 
+export type StopSymbolKind =
+  | 'none'
+  | 'stopped'
+  | 'shattered'
+  | 'detonated_spall'
+  | 'detonated_vent';
+
 export interface TerminalEffectsResult {
   valid: boolean;
   errorCode?: string;
   sourceMode: 'kinetic' | 'heat_transposed';
   fuzeMode: TerminalFuzeMode;
   detonationLocation: FuzeDetonationLocation;
+  stopSymbol: StopSymbolKind;
+  impactStandoffM: number;
+  frontReflectedKPa: number;
   stack: FormattedArmorStack;
   ke: KePenetrationResult;
   he: HeBlastResult | null;
@@ -151,16 +164,40 @@ export function simulateTerminalEffects(
 ): TerminalEffectsResult {
   const stack = formatAndConvolveArmorStack(cfg.plates, materialMap);
 
+  // Enforce HEAT constraint: Base Delay is forbidden for shaped charges (auto-coerced to impact)
+  const sanitizedFuze: TerminalFuzeMode =
+    cfg.sourceMode === 'heat_transposed' && cfg.fuzeMode === 'base_delay'
+      ? 'impact'
+      : cfg.fuzeMode;
+  const standoffM = Math.max(0, Math.min(10, Number(cfg.impactStandoffM) || 0));
+
   // 1. Obtain initial penetrator
   let initialPen: PenetratorSnapshot | null = null;
   let errorCode: string | undefined;
 
   if (cfg.sourceMode === 'heat_transposed') {
-    const heatRes = simulateShapedCharge(design, geom, mass, materialMap, heatCfg);
-    if (!heatRes.valid || !heatRes.penetrator) {
-      errorCode = heatRes.errorCode ?? 'err_heat_none';
+    // First evaluate base HEAT kinematics, then apply extra Impact Standoff as additional jet flight time dt
+    const baseHeat = simulateShapedCharge(design, geom, mass, materialMap, heatCfg);
+    if (!baseHeat.valid || !baseHeat.penetrator) {
+      errorCode = baseHeat.errorCode ?? 'err_heat_none';
+    } else if (sanitizedFuze === 'impact' && standoffM > 0.001) {
+      const tipMmPerUs = Math.max(1.0, baseHeat.jetTipVelMs / 1000);
+      const extraUs = (standoffM * 1000) / tipMmPerUs;
+      const shiftedHeat = simulateShapedCharge(design, geom, mass, materialMap, {
+        ...heatCfg,
+        timeUs: Math.min(baseHeat.tMaxUs, heatCfg.timeUs + extraUs),
+      });
+      const activePen = shiftedHeat.valid && shiftedHeat.penetrator ? shiftedHeat.penetrator : baseHeat.penetrator;
+      // If standoff pushes beyond tMaxUs, apply additional over-standoff dispersion decay
+      const excessUs = Math.max(0, heatCfg.timeUs + extraUs - baseHeat.tMaxUs);
+      const extraDecay =
+        baseHeat.regime === 'efp' ? 1.0 : Math.max(0.15, Math.exp(-excessUs / 120));
+      initialPen = penetratorFromHeat({
+        ...activePen,
+        coherence: activePen.coherence * extraDecay,
+      });
     } else {
-      initialPen = penetratorFromHeat(heatRes.penetrator);
+      initialPen = penetratorFromHeat(baseHeat.penetrator);
     }
   } else {
     initialPen = extractKineticPenetrator(design, geom, mass, materialMap, cfg.impactVelocityMs);
@@ -186,8 +223,11 @@ export function simulateTerminalEffects(
       valid: false,
       errorCode: errorCode ?? 'err_sim_l1_blocked',
       sourceMode: cfg.sourceMode,
-      fuzeMode: cfg.fuzeMode,
+      fuzeMode: sanitizedFuze,
       detonationLocation: 'none',
+      stopSymbol: 'none',
+      impactStandoffM: standoffM,
+      frontReflectedKPa: 0,
       stack,
       ke: dummyKe,
       he: null,
@@ -202,8 +242,7 @@ export function simulateTerminalEffects(
   }
 
   const hasExplosive = mass.explosiveMassKg > 1e-6 && mass.tntEquivalentKg > 1e-6;
-  const effectiveFuze: TerminalFuzeMode = hasExplosive ? cfg.fuzeMode : 'none';
-  const standoffM = Math.max(0, Math.min(10, Number(cfg.impactStandoffM) || 0));
+  const effectiveFuze: TerminalFuzeMode = hasExplosive ? sanitizedFuze : 'none';
 
   // Total metallic LOS thickness of armor stack (for contact HE breach/spall checks)
   const totalMetalThicknessMm = stack.layers
@@ -223,36 +262,59 @@ export function simulateTerminalEffects(
     const sankeySlices: LayerSankeySlice[] = [];
 
     const totalHePhi = Math.max(1, heRes.fragments.reduce((s, f) => s + fragGroupPhi(f), 0));
+    // Compute real-time fragment penetration & rigid-wall reflected overpressure at standoffM
+    const frontReflectedKPa =
+      standoffM > 0.02 && heRes.valid
+        ? reflectedOverpressureKPa(
+            incidentOverpressureKPa(standoffM / Math.cbrt(Math.max(1e-4, heRes.tntEquivalentKg))),
+          )
+        : heRes.valid
+          ? 9999
+          : 0;
+
+    let maxFragPenAtStandoff = 0;
     for (const fg of heRes.fragments) {
+      const penAtDist = fragmentRhaPenMm(
+        fg.meanMassG,
+        fg.forwardVelMs,
+        fg.densityGcm3,
+        fg.strengthMPa,
+        standoffM,
+      );
+      if (penAtDist > maxFragPenAtStandoff) maxFragPenAtStandoff = penAtDist;
       const kind =
         fg.tier === 'heavy' ? 'he_heavy' : fg.tier === 'medium' ? 'he_medium' : 'he_fine';
       frontFans.push({
         kind,
         halfAngleDeg: Math.max(15, Math.min(82, fg.sprayAngleDeg)),
-        reachNorm: Math.max(0.25, Math.min(1.0, fg.rhaPen0mMm / 18)),
+        reachNorm: Math.max(0.2, Math.min(1.0, penAtDist / 16)),
         phiShare: fragGroupPhi(fg) / totalHePhi,
         label: `${fg.count}× ${fg.meanMassG.toFixed(1)}g`,
-        rhaPenMm: standoffM > 1 ? fg.rhaPen5mMm : fg.rhaPen0mMm,
+        rhaPenMm: penAtDist,
         count: fg.count,
       });
     }
 
-    // Contact HE (standoff == 0): check contact blast breach / rear-face spall
+    // Contact or close-airblast HE breach / rear-face spall check
     let defeatedArmor = false;
     let hasCabinDamage = false;
     let cabinOverpressureKPa = 0;
 
-    if (standoffM < 0.05 && heRes.valid) {
-      if (totalMetalThicknessMm <= heRes.contactBreachRhaMm) {
+    if (heRes.valid) {
+      // Standoff attenuates effective blast breach rapidly (contact = 1.0, 1m = ~0.25)
+      const blastAtten = standoffM < 0.05 ? 1.0 : Math.min(0.6, Math.sqrt(frontReflectedKPa / 4500));
+      const effBreachMm = heRes.contactBreachRhaMm * blastAtten;
+      const effSpallMm = heRes.contactSpallRhaMm * blastAtten;
+
+      if (totalMetalThicknessMm <= effBreachMm || maxFragPenAtStandoff >= totalMetalThicknessMm) {
         defeatedArmor = true;
         hasCabinDamage = true;
-        cabinOverpressureKPa = 180;
-      } else if (totalMetalThicknessMm <= heRes.contactSpallRhaMm) {
+        cabinOverpressureKPa = standoffM < 0.05 ? 180 : Math.min(120, frontReflectedKPa * 0.25);
+      } else if (totalMetalThicknessMm <= effSpallMm) {
         hasCabinDamage = true;
-        cabinOverpressureKPa = 25;
+        cabinOverpressureKPa = standoffM < 0.05 ? 25 : Math.min(20, frontReflectedKPa * 0.05);
       }
 
-      // Check rear-face spall on final metallic layer
       const lastSolid = [...stack.layers].reverse().find((l) => !l.isVoid);
       if (hasCabinDamage && lastSolid && lastSolid.density >= 4.0 && lastSolid.ductility >= 6) {
         const spall = buildSpallGroup(
@@ -261,7 +323,7 @@ export function simulateTerminalEffects(
           lastSolid.density,
           lastSolid.strength,
           lastSolid.thicknessMm,
-          heRes.gurneyVelMs,
+          heRes.gurneyVelMs * Math.max(0.35, blastAtten),
           defeatedArmor ? 1.0 : 0.65,
         );
         allFragments.push(spall);
@@ -277,9 +339,9 @@ export function simulateTerminalEffects(
       }
     }
 
-    // Build Sankey slices showing HE fragments interacting with Plate 0 (single-fragment pen check!)
-    const maxFragPen = Math.max(0, ...heRes.fragments.map((f) => (standoffM > 1 ? f.rhaPen5mMm : f.rhaPen0mMm)));
-    let curHePhi = totalHePhi;
+    // Build Sankey slices showing HE fragments interacting with Plate 0 (using real standoffM penetration)
+    const maxFragPen = maxFragPenAtStandoff;
+    let curHePhi = totalHePhi * Math.max(0.15, Math.exp(-0.22 * standoffM));
     for (const l of stack.layers) {
       if (l.isVoid) {
         sankeySlices.push({
@@ -329,6 +391,9 @@ export function simulateTerminalEffects(
       sourceMode: cfg.sourceMode,
       fuzeMode: effectiveFuze,
       detonationLocation: standoffM < 0.05 ? 'front_contact' : 'front_air',
+      stopSymbol: 'none',
+      impactStandoffM: standoffM,
+      frontReflectedKPa,
       stack,
       ke: keDummy,
       he: heRes,
@@ -594,11 +659,28 @@ export function simulateTerminalEffects(
 
   const hasCabinDamage = keRes.defeatedAll || exitFans.length > 0 || cabinOverpressureKPa > 5;
 
+  // Determine exact in-armor stop symbol for clear visual differentiation
+  let stopSymbol: StopSymbolKind = 'none';
+  if (!keRes.defeatedAll && keRes.finalOutcome !== 'ricochet') {
+    if (detonationLocation === 'inside_spalled_rear') {
+      stopSymbol = 'detonated_spall';
+    } else if (detonationLocation === 'inside_vented_out') {
+      stopSymbol = 'detonated_vent';
+    } else if (keRes.finalOutcome === 'shattered' || shatterActive) {
+      stopSymbol = 'shattered';
+    } else {
+      stopSymbol = 'stopped';
+    }
+  }
+
   return {
     valid: true,
     sourceMode: cfg.sourceMode,
     fuzeMode: effectiveFuze,
     detonationLocation,
+    stopSymbol,
+    impactStandoffM: standoffM,
+    frontReflectedKPa: 0,
     stack,
     ke: keRes,
     he: heRes,

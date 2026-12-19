@@ -13,6 +13,7 @@ import {
   simulateTerminalEffects,
   type ExitFanSegment,
   type FuzeDetonationLocation,
+  type StopSymbolKind,
   type TerminalEffectsConfig,
   type TerminalEffectsResult,
   type TerminalFuzeMode,
@@ -20,7 +21,6 @@ import {
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { escapeHtml, formatMass } from './helpers';
-import { createRng, GLOBAL_VFX_SEED } from './noise';
 import { drawRetroChart } from './retroChart';
 
 export function createDefaultTerminalConfig(): TerminalEffectsConfig {
@@ -122,7 +122,12 @@ function findPrimaryLayerIndex(
   return bestIdx;
 }
 
-/** Draws nested physical dispersion fans at (ox, oy) pointing in dir (+1 right, -1 left). */
+/**
+ * Draws clean, uncluttered radar-sector dispersion fans at (ox, oy) pointing in dir (+1 right, -1 left):
+ * - Merges 3 HE tiers into at most 2 clean layers (outer fine/med wide sector + inner heavy core)
+ * - Removes noisy random rays; uses crisp low-alpha fills + outer arc borders + staggered labels
+ * - Main surviving penetrator drawn as a crisp solid core arrow on top
+ */
 function drawDispersionFans(
   ctx: CanvasRenderingContext2D,
   ox: number,
@@ -133,27 +138,72 @@ function drawDispersionFans(
 ): void {
   if (fans.length === 0) return;
 
-  // Draw widest fans first so narrow core arrow sits crisply on top
-  const sorted = [...fans].sort((a, b) => b.halfAngleDeg - a.halfAngleDeg);
+  // Collapse he_fine + he_medium into a single outer HE sector to prevent muddy triple-overlap
+  const merged: ExitFanSegment[] = [];
+  let heOuter: ExitFanSegment | null = null;
+  for (const f of fans) {
+    if (f.kind === 'he_fine' || f.kind === 'he_medium') {
+      if (!heOuter) {
+        heOuter = { ...f, kind: 'he_medium', label: `HE ±${Math.round(f.halfAngleDeg)}°` };
+      } else {
+        heOuter.halfAngleDeg = Math.max(heOuter.halfAngleDeg, f.halfAngleDeg);
+        heOuter.reachNorm = Math.max(heOuter.reachNorm, f.reachNorm);
+        heOuter.count += f.count;
+        heOuter.label = `HE ±${Math.round(heOuter.halfAngleDeg)}°`;
+      }
+    } else {
+      merged.push(f);
+    }
+  }
+  if (heOuter) merged.push(heOuter);
 
-  const styleMap: Record<
-    ExitFanSegment['kind'],
-    { fill: string; stroke: string; rays: number }
-  > = {
-    he_fine: { fill: 'rgba(240, 196, 25, 0.24)', stroke: '#b8860b', rays: 12 },
-    he_medium: { fill: 'rgba(230, 138, 0, 0.30)', stroke: '#cc5500', rays: 10 },
-    he_heavy: { fill: 'rgba(204, 68, 0, 0.36)', stroke: '#992200', rays: 7 },
-    armor_spall: { fill: 'rgba(29, 95, 167, 0.32)', stroke: '#104080', rays: 9 },
-    shatter: { fill: 'rgba(0, 150, 150, 0.38)', stroke: '#006666', rays: 6 },
-    main: { fill: 'rgba(0, 145, 0, 0.72)', stroke: '#005500', rays: 0 },
+  // Widest first so narrower/denser sectors & main core sit cleanly on top
+  const sorted = [...merged].sort((a, b) => b.halfAngleDeg - a.halfAngleDeg);
+
+  const styleMap: Record<ExitFanSegment['kind'], { fill: string; stroke: string; text: string }> = {
+    he_fine: { fill: 'rgba(235, 175, 20, 0.14)', stroke: '#b8860b', text: '#8a6500' },
+    he_medium: { fill: 'rgba(230, 140, 15, 0.16)', stroke: '#c45b00', text: '#994400' },
+    he_heavy: { fill: 'rgba(204, 68, 0, 0.24)', stroke: '#992200', text: '#801a00' },
+    armor_spall: { fill: 'rgba(29, 95, 167, 0.20)', stroke: '#104080', text: '#104080' },
+    shatter: { fill: 'rgba(0, 145, 145, 0.24)', stroke: '#006666', text: '#005555' },
+    main: { fill: 'rgba(0, 140, 0, 0.85)', stroke: '#004d00', text: '#005500' },
   };
 
-  const rng = createRng(GLOBAL_VFX_SEED ^ 0xfa4512);
+  const labelsToDraw: { x: number; y: number; color: string; text: string }[] = [];
 
   for (const fan of sorted) {
     const st = styleMap[fan.kind];
-    const radPx = Math.max(22, fan.reachNorm * maxReachPx);
-    const halfRad = (Math.min(82, fan.halfAngleDeg) * Math.PI) / 180;
+    const radPx = Math.max(26, fan.reachNorm * maxReachPx);
+
+    if (fan.kind === 'main') {
+      // Crisp solid core arrow for surviving main penetrator
+      const endX = ox + dir * radPx;
+      ctx.save();
+      ctx.fillStyle = st.fill;
+      ctx.strokeStyle = st.stroke;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(ox, oy - 3.5);
+      ctx.lineTo(endX - dir * 10, oy - 3.5);
+      ctx.lineTo(endX - dir * 10, oy - 7);
+      ctx.lineTo(endX, oy);
+      ctx.lineTo(endX - dir * 10, oy + 7);
+      ctx.lineTo(endX - dir * 10, oy + 3.5);
+      ctx.lineTo(ox, oy + 3.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      labelsToDraw.push({
+        x: endX + dir * 4,
+        y: oy + 3,
+        color: st.text,
+        text: `Main ${fan.label}`,
+      });
+      continue;
+    }
+
+    const halfRad = (Math.min(78, fan.halfAngleDeg) * Math.PI) / 180;
     const baseAngle = dir === 1 ? 0 : Math.PI;
 
     ctx.save();
@@ -164,25 +214,135 @@ function drawDispersionFans(
     ctx.fillStyle = st.fill;
     ctx.fill();
     ctx.strokeStyle = st.stroke;
-    ctx.lineWidth = fan.kind === 'main' ? 1.5 : 1;
+    ctx.lineWidth = 1.1;
     ctx.stroke();
+    ctx.restore();
 
-    // Subtle deterministic internal fragment rays for non-monolithic fans
-    if (st.rays > 0) {
-      ctx.strokeStyle = st.stroke;
-      ctx.globalAlpha = 0.55;
-      ctx.lineWidth = 0.9;
-      for (let i = 0; i < st.rays; i++) {
-        const a = baseAngle + (rng() * 2 - 1) * halfRad * 0.92;
-        const len = radPx * (0.55 + 0.45 * rng());
-        ctx.beginPath();
-        ctx.moveTo(ox, oy);
-        ctx.lineTo(ox + Math.cos(a) * len, oy + Math.sin(a) * len);
-        ctx.stroke();
-      }
+    if (dir === 1) {
+      const lblAngle = -halfRad * 0.78;
+      labelsToDraw.push({
+        x: ox + Math.cos(lblAngle) * (radPx + 4),
+        y: oy + Math.sin(lblAngle) * (radPx + 4),
+        color: st.text,
+        text:
+          fan.kind === 'armor_spall'
+            ? `Spall ±${Math.round(fan.halfAngleDeg)}°`
+            : fan.kind === 'shatter'
+              ? `Shatter ±${Math.round(fan.halfAngleDeg)}°`
+              : fan.kind === 'he_heavy'
+                ? `HE Core`
+                : fan.label,
+      });
+    }
+  }
+
+  // Draw staggered callout labels in right cabin (prevent vertical overlap)
+  if (dir === 1 && labelsToDraw.length > 0) {
+    labelsToDraw.sort((a, b) => a.y - b.y);
+    ctx.save();
+    ctx.font = 'bold 9px Tahoma, sans-serif';
+    ctx.textAlign = 'left';
+    let lastY = -999;
+    for (const lb of labelsToDraw) {
+      const y = Math.max(lastY + 11, lb.y);
+      lastY = y;
+      ctx.fillStyle = lb.color;
+      ctx.fillText(lb.text, lb.x, y);
     }
     ctx.restore();
   }
+}
+
+/** Draws distinct engineering symbols for the 3 in-armor termination modes. */
+function drawStopSymbol(
+  ctx: CanvasRenderingContext2D,
+  kind: StopSymbolKind,
+  x: number,
+  y: number,
+  entryX: number,
+): void {
+  if (kind === 'none') return;
+  ctx.save();
+
+  if (kind === 'stopped') {
+    // Blunt stop bar ┫ (hard embedded stop)
+    ctx.strokeStyle = '#800000';
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 12);
+    ctx.lineTo(x, y + 12);
+    ctx.stroke();
+    ctx.fillStyle = '#cc0000';
+    ctx.beginPath();
+    ctx.arc(x - 3, y, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  } else if (kind === 'shattered') {
+    // Fracture star ✕ + micro-debris dots
+    ctx.strokeStyle = '#007777';
+    ctx.lineWidth = 2.2;
+    const r = 8;
+    ctx.beginPath();
+    ctx.moveTo(x - r, y - r);
+    ctx.lineTo(x + r, y + r);
+    ctx.moveTo(x - r, y + r);
+    ctx.lineTo(x + r, y - r);
+    ctx.stroke();
+    ctx.fillStyle = '#008b8b';
+    for (const [dx, dy] of [
+      [-11, -4],
+      [-9, 7],
+      [7, -9],
+      [9, 6],
+    ]) {
+      ctx.fillRect(x + dx - 1.5, y + dy - 1.5, 3, 3);
+    }
+  } else {
+    // Stopped + Detonated: 8-point orange-gold burst star ✺
+    const spikes = 8;
+    const rOut = 11;
+    const rIn = 4.5;
+    ctx.beginPath();
+    for (let i = 0; i < spikes * 2; i++) {
+      const ang = (i * Math.PI) / spikes;
+      const rad = i % 2 === 0 ? rOut : rIn;
+      const px = x + Math.cos(ang) * rad;
+      const py = y + Math.sin(ang) * rad;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fillStyle = '#ff9900';
+    ctx.fill();
+    ctx.strokeStyle = '#992200';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    if (kind === 'detonated_spall') {
+      // Rightward internal shockwave arc pushing toward rear face
+      ctx.strokeStyle = '#cc4400';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.arc(x + 4, y, 16, -Math.PI * 0.42, Math.PI * 0.42);
+      ctx.stroke();
+    } else if (kind === 'detonated_vent') {
+      // Leftward vent plume escaping back out of entry hole
+      ctx.fillStyle = 'rgba(235, 130, 15, 0.32)';
+      ctx.strokeStyle = '#cc5500';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(entryX, y);
+      ctx.arc(entryX, y, 26, Math.PI - 0.55, Math.PI + 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
 }
 
 /**
@@ -390,8 +550,8 @@ function renderTerminalCutawayCanvas(
     penPhi(res.ke.initialPenetrator),
     ...res.sankeySlices.map((s) => s.mainInPhi + s.shatterInPhi + s.spallInPhi + s.heInPhi),
   );
-  const MAX_BAND_H = 26;
-  const hOf = (phi: number) => (phi <= 1e-6 ? 0 : Math.max(2, (phi / phiRef) * MAX_BAND_H));
+  const MAX_BAND_H = 46;
+  const hOf = (phi: number) => (phi <= 1e-6 ? 0 : Math.max(3, (phi / phiRef) * MAX_BAND_H));
 
   const spallPattern = makeSankeyPattern(ctx, 'spall');
   const hePattern = makeSankeyPattern(ctx, 'he');
@@ -551,25 +711,42 @@ function renderTerminalCutawayCanvas(
     }
 
     if (stopped) {
-      const stopX = faceXAtY(q.tlX, q.blX, centerY) + (q.x1 - q.x0) * sl.depthFrac;
-      ctx.fillStyle = '#cc0000';
-      ctx.beginPath();
-      ctx.arc(stopX, centerY, 4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = '#000000';
-      ctx.stroke();
+      const xEntry = faceXAtY(q.tlX, q.blX, centerY);
+      const stopX = xEntry + (q.x1 - q.x0) * sl.depthFrac;
+      const firstEntryX = faceXAtY(quads[0].tlX, quads[0].blX, centerY);
+      drawStopSymbol(ctx, res.stopSymbol, stopX, centerY, firstEntryX);
     }
   }
 
-  // --- Front-of-Armor Burst (Impact Fuze) ---
-  if (res.frontFans.length > 0) {
+  // --- Front-of-Armor Burst (Impact Fuze, visually offset by impactStandoffM) ---
+  if (res.frontFans.length > 0 || (res.fuzeMode === 'impact' && res.impactStandoffM > 0.01)) {
     const firstQ = quads[0];
-    const fx = faceXAtY(firstQ.tlX, firstQ.blX, centerY) - 4;
-    drawDispersionFans(ctx, fx, centerY, Math.min(85, approachW * 0.65), res.frontFans, -1);
-    ctx.fillStyle = '#cc3300';
-    ctx.beginPath();
-    ctx.arc(fx, centerY, 5, 0, Math.PI * 2);
-    ctx.fill();
+    const plate0X = faceXAtY(firstQ.tlX, firstQ.blX, centerY);
+    const maxOffsetPx = Math.max(24, approachW * 0.62);
+    const offsetPx = Math.min(maxOffsetPx, (res.impactStandoffM / 5) * maxOffsetPx);
+    const fx = plate0X - 4 - offsetPx;
+
+    if (res.impactStandoffM > 0.01) {
+      ctx.save();
+      ctx.strokeStyle = '#993300';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(fx, centerY + 18);
+      ctx.lineTo(plate0X, centerY + 18);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#802000';
+      ctx.font = 'bold 9px Tahoma, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${res.impactStandoffM.toFixed(1)} m`, (fx + plate0X) * 0.5, centerY + 30);
+      ctx.restore();
+    }
+
+    if (res.frontFans.length > 0) {
+      drawDispersionFans(ctx, fx, centerY, Math.min(82, approachW * 0.55), res.frontFans, -1);
+    }
+    drawStopSymbol(ctx, 'detonated_spall', fx, centerY, fx);
   }
 
   // --- Zone 3: Right Behind-Armor Cabin Dispersion Fans & Cabin Blast Ring ---
@@ -666,7 +843,7 @@ export function renderTerminalSubView(
                 <select id="term-fuze-sel">
                   <option value="none" ${opts.term.fuzeMode === 'none' ? 'selected' : ''}>${tr('term_fuze_none')}</option>
                   <option value="impact" ${opts.term.fuzeMode === 'impact' ? 'selected' : ''}>${tr('term_fuze_impact')}</option>
-                  <option value="base_delay" ${opts.term.fuzeMode === 'base_delay' ? 'selected' : ''}>${tr('term_fuze_delay')}</option>
+                  <option id="term-opt-delay" value="base_delay" ${opts.term.fuzeMode === 'base_delay' ? 'selected' : ''} ${opts.term.sourceMode === 'heat_transposed' ? 'disabled' : ''}>${tr('term_fuze_delay')}</option>
                 </select>
               </label>
               <label id="term-standoff-row" style="${opts.term.fuzeMode === 'impact' ? '' : 'display:none;'}">${tr('term_standoff')}
@@ -932,6 +1109,16 @@ export function renderTerminalSubView(
       opts.term.sourceMode = r.value === 'heat_transposed' ? 'heat_transposed' : 'kinetic';
       const velRow = container.querySelector<HTMLElement>('#term-vel-row');
       if (velRow) velRow.style.display = opts.term.sourceMode === 'heat_transposed' ? 'none' : '';
+      // Enforce HEAT constraint: disable Base Delay in UI & auto-switch to Impact
+      const delayOpt = container.querySelector<HTMLOptionElement>('#term-opt-delay');
+      const fuzeSel = container.querySelector<HTMLSelectElement>('#term-fuze-sel');
+      const stRow = container.querySelector<HTMLElement>('#term-standoff-row');
+      if (delayOpt) delayOpt.disabled = opts.term.sourceMode === 'heat_transposed';
+      if (opts.term.sourceMode === 'heat_transposed' && opts.term.fuzeMode === 'base_delay') {
+        opts.term.fuzeMode = 'impact';
+        if (fuzeSel) fuzeSel.value = 'impact';
+        if (stRow) stRow.style.display = '';
+      }
       evaluateAndDraw();
     });
   });
