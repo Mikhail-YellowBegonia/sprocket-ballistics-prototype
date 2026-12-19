@@ -208,15 +208,22 @@ function renderKeCutawayCanvas(
     return ratio <= 0.005 ? 0 : Math.max(1.5, ratio * MAX_HALF_W);
   };
 
-  // Incoming ribbon segment on the left
+  // Helper: x-coordinate along a tilted layer face (tlX at padT, blX at padT + plateH) at arbitrary y
+  const faceXAtY = (topX: number, botX: number, y: number): number => {
+    const t = (y - padT) / Math.max(1, plateH);
+    return topX + t * (botX - topX);
+  };
+
+  // Incoming ribbon segment on the left (right edge hugs first layer's tilted left face)
+  const firstQ = quads[0];
   ctx.save();
   ctx.fillStyle = 'rgba(204, 24, 16, 0.72)';
   ctx.strokeStyle = '#800000';
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(14, centerY - MAX_HALF_W);
-  ctx.lineTo(padL, centerY - MAX_HALF_W);
-  ctx.lineTo(padL, centerY + MAX_HALF_W);
+  ctx.lineTo(faceXAtY(firstQ.tlX, firstQ.blX, centerY - MAX_HALF_W), centerY - MAX_HALF_W);
+  ctx.lineTo(faceXAtY(firstQ.tlX, firstQ.blX, centerY + MAX_HALF_W), centerY + MAX_HALF_W);
   ctx.lineTo(14, centerY + MAX_HALF_W);
   ctx.closePath();
   ctx.fill();
@@ -227,55 +234,69 @@ function renderKeCutawayCanvas(
     if (!q) return;
     const hwIn = halfWOf(node.stateIn);
     const hwOut = halfWOf(node.stateOut);
-    const wPx = q.x1 - q.x0;
     const frac =
       node.effectiveThicknessMm > 0
         ? Math.max(0, Math.min(1, node.depthPenetratedMm / node.effectiveThicknessMm))
         : 1;
-    const endX = q.x0 + wPx * frac;
+
+    const yInTop = yCenter - hwIn;
+    const yInBot = yCenter + hwIn;
+    const xLTop = faceXAtY(q.tlX, q.blX, yInTop);
+    const xLBot = faceXAtY(q.tlX, q.blX, yInBot);
 
     if (node.outcome === 'ricochet') {
-      // Deflected upward ribbon at plate entry
+      // Deflected upward ribbon at tilted plate entry face
+      const xHit = faceXAtY(q.tlX, q.blX, yCenter);
       ctx.save();
       ctx.fillStyle = 'rgba(204, 24, 16, 0.45)';
       ctx.strokeStyle = '#800000';
       ctx.setLineDash([3, 2]);
       ctx.beginPath();
-      ctx.moveTo(q.x0, yCenter - hwIn);
-      ctx.lineTo(q.x0 - 26, yCenter - 40 - hwIn * 0.6);
-      ctx.lineTo(q.x0 - 26, yCenter - 40 + hwIn * 0.6);
-      ctx.lineTo(q.x0, yCenter + hwIn);
+      ctx.moveTo(xLTop, yInTop);
+      ctx.lineTo(xHit - 26, yCenter - 40 - hwIn * 0.6);
+      ctx.lineTo(xHit - 26, yCenter - 40 + hwIn * 0.6);
+      ctx.lineTo(xLBot, yInBot);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#a00000';
       ctx.font = 'bold 10px Tahoma, sans-serif';
-      ctx.fillText(outcomeLabel(locale, 'ricochet'), q.x0 - 24, yCenter - 46);
+      ctx.fillText(outcomeLabel(locale, 'ricochet'), xHit - 24, yCenter - 46);
       ctx.restore();
       return;
     }
 
-    // Tapered Sankey trapezoid through this layer
-    const hwEnd = node.outcome === 'stopped' || node.outcome === 'shattered' ? 0.5 : hwOut;
+    // Tapered Sankey quad: left & right edges conform to the layer's tilted faces
+    const stopped = node.outcome === 'stopped' || node.outcome === 'shattered';
+    const hwEnd = stopped ? 0.5 : hwOut;
+    const yOutTop = yCenter - hwEnd;
+    const yOutBot = yCenter + hwEnd;
+
+    const xRTopFull = faceXAtY(q.trX, q.brX, yOutTop);
+    const xRBotFull = faceXAtY(q.trX, q.brX, yOutBot);
+    const xRTop = stopped ? xLTop + (xRTopFull - xLTop) * frac : xRTopFull;
+    const xRBot = stopped ? xLBot + (xRBotFull - xLBot) * frac : xRBotFull;
+
     ctx.fillStyle = node.isVoid
       ? 'rgba(210, 110, 20, 0.35)'
       : 'rgba(204, 24, 16, 0.68)';
     ctx.strokeStyle = node.isVoid ? '#b35900' : '#800000';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(q.x0, yCenter - hwIn);
-    ctx.lineTo(endX, yCenter - hwEnd);
-    ctx.lineTo(endX, yCenter + hwEnd);
-    ctx.lineTo(q.x0, yCenter + hwIn);
+    ctx.moveTo(xLTop, yInTop);
+    ctx.lineTo(xRTop, yOutTop);
+    ctx.lineTo(xRBot, yOutBot);
+    ctx.lineTo(xLBot, yInBot);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    if (node.outcome === 'stopped' || node.outcome === 'shattered') {
+    if (stopped) {
+      const stopX = (xRTop + xRBot) * 0.5;
       ctx.fillStyle = '#cc0000';
       ctx.beginPath();
-      ctx.arc(endX, yCenter, 3.5, 0, Math.PI * 2);
+      ctx.arc(stopX, yCenter, 3.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#000000';
       ctx.stroke();
@@ -293,25 +314,28 @@ function renderKeCutawayCanvas(
         drawSankeyNode(child, yCenter + offset);
       });
     } else if (res.defeatedAll && node.stateOut) {
-      // Surviving residual Sankey arrow exiting the final plate
+      // Surviving residual Sankey arrow exiting the final plate's tilted right face
       const exitHw = Math.max(2, hwOut);
+      const exTop = faceXAtY(q.trX, q.brX, yCenter - exitHw);
+      const exBot = faceXAtY(q.trX, q.brX, yCenter + exitHw);
+      const tipBase = Math.max(exTop, exBot) + 22;
       const ratioPct = Math.round((destructivePotential(node.stateOut) / phi0) * 100);
       ctx.fillStyle = 'rgba(0, 138, 0, 0.72)';
       ctx.strokeStyle = '#005000';
       ctx.beginPath();
-      ctx.moveTo(q.x1, yCenter - exitHw);
-      ctx.lineTo(q.x1 + 26, yCenter - exitHw);
-      ctx.lineTo(q.x1 + 26, yCenter - exitHw - 4);
-      ctx.lineTo(q.x1 + 38, yCenter);
-      ctx.lineTo(q.x1 + 26, yCenter + exitHw + 4);
-      ctx.lineTo(q.x1 + 26, yCenter + exitHw);
-      ctx.lineTo(q.x1, yCenter + exitHw);
+      ctx.moveTo(exTop, yCenter - exitHw);
+      ctx.lineTo(tipBase, yCenter - exitHw);
+      ctx.lineTo(tipBase, yCenter - exitHw - 4);
+      ctx.lineTo(tipBase + 12, yCenter);
+      ctx.lineTo(tipBase, yCenter + exitHw + 4);
+      ctx.lineTo(tipBase, yCenter + exitHw);
+      ctx.lineTo(exBot, yCenter + exitHw);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#006400';
       ctx.font = 'bold 10px Tahoma, sans-serif';
-      ctx.fillText(`${ratioPct}%`, q.x1 + 4, yCenter - exitHw - 6);
+      ctx.fillText(`${ratioPct}%`, exTop + 4, yCenter - exitHw - 6);
     }
   };
 
