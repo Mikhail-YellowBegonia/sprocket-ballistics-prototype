@@ -89,6 +89,18 @@ export const DEFAULT_MATERIALS: Material[] = [
     hatch: 'solid',
   },
   {
+    id: 'Ceramic_Al2O3',
+    name: 'Ceramic (Al₂O₃)',
+    density: 3.9,
+    strength: 2500,
+    ductility: 1,
+    tntEquivalent: 0,
+    detonationVelocity: 0,
+    insensitivity: 1.0,
+    color: '#e8e4d8',
+    hatch: 'dots',
+  },
+  {
     id: 'Picric_Acid',
     name: 'Picric Acid (HE)',
     density: 1.76,

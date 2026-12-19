@@ -13,20 +13,23 @@ import {
   type GunConfig,
   type InternalBallisticsResult,
 } from '../model/sim/internalBallistics';
+import type { KeSimConfig } from '../model/sim/kePenetration';
 import type { HeatConfig } from '../model/sim/shapedCharge';
 import type { AmmoDesign, Material } from '../model/types';
 import { drawRoundAt } from './canvas';
 import { createDefaultHeatConfig, renderHeatSubView } from './heatView';
 import { escapeHtml, formatMass } from './helpers';
+import { createDefaultKeConfig, renderKeSubView } from './keView';
 import { drawRetroChart, type ChartSeries } from './retroChart';
 
-export type SimSubTab = 'ballistics' | 'heat';
+export type SimSubTab = 'ballistics' | 'heat' | 'ke';
 
 export interface SimViewState {
   subTab: SimSubTab;
   gun: GunConfig;
   ext: ExternalConfig;
   heat: HeatConfig;
+  ke: KeSimConfig;
 }
 
 export function createSimViewState(): SimViewState {
@@ -41,6 +44,7 @@ export function createSimViewState(): SimViewState {
       maxRangeM: 2000,
     },
     heat: createDefaultHeatConfig(),
+    ke: createDefaultKeConfig(),
   };
 }
 
@@ -726,7 +730,7 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       <div class="sim-subtabs">
         <button class="sim-subtab ${activeTab === 'ballistics' ? 'active' : ''}" data-subtab="ballistics">${tr('sim_tab_ballistics')}</button>
         <button class="sim-subtab ${activeTab === 'heat' ? 'active' : ''}" data-subtab="heat">${tr('sim_tab_heat')}</button>
-        <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_ke')}</button>
+        <button class="sim-subtab ${activeTab === 'ke' ? 'active' : ''}" data-subtab="ke">${tr('sim_tab_ke')}</button>
         <button class="sim-subtab" disabled title="${tr('sim_coming_soon')}">${tr('sim_tab_he')}</button>
       </div>
       <div id="sim-subtab-body"></div>
@@ -753,6 +757,28 @@ export function renderSimulationView(container: HTMLElement, ctx: SimViewContext
       mass,
       matMap,
       heat: ctx.sim.heat,
+    });
+    return;
+  }
+
+  if (activeTab === 'ke') {
+    const ibRef = simulateInternalBallistics(ctx.design, geom, mass, matMap, gun);
+    const ebRef = simulateExternalBallistics(ctx.design, geom, mass, matMap, ibRef, extCfg);
+    const v0 = ibRef.valid ? Math.max(50, ibRef.muzzleVelocityMs) : 850;
+    const row1k = ebRef.valid ? ebRef.rangeTable.find((r) => r.rangeM === 1000) : undefined;
+    const v1k = row1k ? row1k.vMs : v0 * 0.8;
+
+    renderKeSubView(bodyEl, {
+      locale: ctx.locale,
+      design: ctx.design,
+      geom,
+      mass,
+      materials: ctx.materials,
+      matMap,
+      ke: ctx.sim.ke,
+      heat: ctx.sim.heat,
+      ballisticsV0Ms: v0,
+      ballisticsV1000Ms: v1k,
     });
     return;
   }
