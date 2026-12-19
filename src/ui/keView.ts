@@ -12,6 +12,8 @@ import {
   type ArmorEffectKind,
   type KePenetrationResult,
   type KeSimConfig,
+  type PenetrationNode,
+  type PenetratorSnapshot,
 } from '../model/sim/kePenetration';
 import { simulateShapedCharge, type HeatConfig } from '../model/sim/shapedCharge';
 import type { AmmoDesign, Material } from '../model/types';
@@ -47,9 +49,19 @@ function outcomeLabel(locale: Locale, outcome: string): string {
   return t(locale, map[outcome] ?? 'ke_out_stopped');
 }
 
+/** Destructive potential index: geometric mean of KE and momentum = sqrt(Ek * p) ∝ m * v^1.5. */
+function destructivePotential(pen: PenetratorSnapshot): number {
+  const ek = 0.5 * pen.massKg * pen.velocityMs * pen.velocityMs;
+  const p = pen.massKg * pen.velocityMs;
+  return Math.sqrt(Math.max(0, ek * p)) * Math.max(0.1, pen.coherence);
+}
+
 /**
- * Renders a utilitarian 2D cutaway of the formatted armor stack (plates tilted at obliquity,
- * auto-inserted Void air gaps, active trigram effect tags, and penetrator path).
+ * Renders a 2D cutaway of the formatted armor stack:
+ * - Solid plates tilted at obliquityDeg; auto-inserted Void gaps rendered as general trapezoids
+ *   matching the exact faces of adjacent plates (no upright rectangle mismatch).
+ * - Tree-driven Sankey flow ribbon whose thickness scales with destructive potential sqrt(Ek * p),
+ *   ready to fork automatically when node.children contains shatter/spall branches.
  */
 function renderKeCutawayCanvas(
   canvas: HTMLCanvasElement,
@@ -82,7 +94,6 @@ function renderKeCutawayCanvas(
   const layers = res.stack.layers;
   if (layers.length === 0) return;
 
-  // Compute total horizontal LOS extent of all formatted layers
   const layerSpanMm = layers.map((l) =>
     l.isVoid
       ? l.thicknessMm
@@ -91,7 +102,7 @@ function renderKeCutawayCanvas(
   const totalLosMm = Math.max(40, layerSpanMm.reduce((a, b) => a + b, 0));
 
   const padL = 70;
-  const padR = 54;
+  const padR = 64;
   const padT = 36;
   const padB = 34;
   const availW = Math.max(120, cssW - padL - padR);
@@ -99,149 +110,213 @@ function renderKeCutawayCanvas(
   const centerY = padT + plateH * 0.5;
   const scaleX = availW / totalLosMm;
 
-  // Draw each formatted layer left -> right
+  const slantOf = (deg: number) =>
+    Math.min(plateH * 0.36, Math.tan((deg * Math.PI) / 180) * (plateH * 0.24));
+
+  // Precompute centerline x0..x1 and top/bottom quad corners for every layer
+  // Void gaps inherit left face slant from prev solid plate and right face slant from next solid plate
+  interface LayerQuad {
+    x0: number;
+    x1: number;
+    tlX: number;
+    trX: number;
+    brX: number;
+    blX: number;
+  }
+  const quads: LayerQuad[] = [];
   let curX = padL;
-  const layerRects: { x0: number; x1: number }[] = [];
 
   for (let i = 0; i < layers.length; i++) {
     const l = layers[i];
     const wPx = Math.max(l.isVoid ? 6 : 8, layerSpanMm[i] * scaleX);
     const x0 = curX;
     const x1 = curX + wPx;
-    layerRects.push({ x0, x1 });
+
+    if (!l.isVoid) {
+      const s = slantOf(l.obliquityDeg);
+      quads.push({ x0, x1, tlX: x0 + s, trX: x1 + s, brX: x1 - s, blX: x0 - s });
+    } else {
+      // General trapezoid: left edge hugs previous plate's right face, right edge hugs next plate's left face
+      const prevDeg = i > 0 && !layers[i - 1].isVoid ? layers[i - 1].obliquityDeg : 0;
+      const nextDeg = i < layers.length - 1 && !layers[i + 1].isVoid ? layers[i + 1].obliquityDeg : prevDeg;
+      const sL = slantOf(prevDeg);
+      const sR = slantOf(nextDeg);
+      // Ensure non-crossing trapezoid edges if angles differ sharply on a narrow gap
+      const tlX = x0 + sL;
+      const blX = x0 - sL;
+      const trX = Math.max(tlX + 2, x1 + sR);
+      const brX = Math.max(blX + 2, x1 - sR);
+      quads.push({ x0, x1, tlX, trX, brX, blX });
+    }
+    curX = x1;
+  }
+
+  // Draw formatted layers
+  for (let i = 0; i < layers.length; i++) {
+    const l = layers[i];
+    const q = quads[i];
+    const midX = (q.x0 + q.x1) * 0.5;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(q.tlX, padT);
+    ctx.lineTo(q.trX, padT);
+    ctx.lineTo(q.brX, padT + plateH);
+    ctx.lineTo(q.blX, padT + plateH);
+    ctx.closePath();
 
     if (l.isVoid) {
-      // Auto-inserted Air Gap
-      ctx.save();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-      ctx.fillRect(x0, padT, wPx, plateH);
-      ctx.strokeStyle = '#90a4ae';
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+      ctx.fill();
+      ctx.strokeStyle = '#78909c';
+      ctx.lineWidth = 1;
       ctx.setLineDash([3, 3]);
-      ctx.strokeRect(x0 + 0.5, padT + 0.5, wPx - 1, plateH - 1);
-      ctx.fillStyle = '#607d8b';
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#546e7a';
       ctx.font = '10px Tahoma, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(`${l.thicknessMm}mm`, (x0 + x1) * 0.5, padT + plateH + 14);
-      ctx.restore();
+      ctx.fillText(`${l.thicknessMm}mm`, midX, padT + plateH + 14);
     } else {
-      // Parallelogram representing tilted plate at obliquityDeg
-      const slantPx = Math.min(plateH * 0.42, Math.tan((l.obliquityDeg * Math.PI) / 180) * (plateH * 0.25));
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(x0 + slantPx, padT);
-      ctx.lineTo(x1 + slantPx, padT);
-      ctx.lineTo(x1 - slantPx, padT + plateH);
-      ctx.lineTo(x0 - slantPx, padT + plateH);
-      ctx.closePath();
       ctx.fillStyle = l.color;
       ctx.fill();
       ctx.strokeStyle = '#111111';
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Bottom dimension label
       ctx.fillStyle = '#111111';
       ctx.font = '10px Tahoma, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(`${l.thicknessMm}@${l.obliquityDeg}°`, (x0 + x1) * 0.5, padT + plateH + 14);
+      ctx.fillText(`${l.thicknessMm}@${l.obliquityDeg}°`, midX, padT + plateH + 14);
 
-      // Top trigram effect badge if any
       if (l.trigramEffects.length > 0) {
         const tag = effectLabel(locale, l.trigramEffects[0].kind);
         ctx.fillStyle = '#000080';
         ctx.font = 'bold 9px Tahoma, sans-serif';
-        ctx.fillText(tag, (x0 + x1) * 0.5, padT - 6 - (i % 2) * 11);
+        ctx.fillText(tag, midX, padT - 6 - (i % 2) * 11);
       }
-      ctx.restore();
     }
-
-    curX = x1;
+    ctx.restore();
   }
 
-  // Draw incoming penetrator arrow on the left
+  // --- Sankey Flow Ribbon (recursive over PenetrationNode tree) ---
+  const phi0 = Math.max(1e-6, destructivePotential(res.initialPenetrator));
+  const MAX_HALF_W = 11; // full incoming ribbon width = 22px
+  const halfWOf = (pen: PenetratorSnapshot | null): number => {
+    if (!pen) return 0;
+    const ratio = Math.max(0, Math.min(1, destructivePotential(pen) / phi0));
+    return ratio <= 0.005 ? 0 : Math.max(1.5, ratio * MAX_HALF_W);
+  };
+
+  // Incoming ribbon segment on the left
   ctx.save();
-  ctx.strokeStyle = '#cc0000';
-  ctx.lineWidth = 2.5;
+  ctx.fillStyle = 'rgba(204, 24, 16, 0.72)';
+  ctx.strokeStyle = '#800000';
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(14, centerY);
-  ctx.lineTo(padL, centerY);
-  ctx.stroke();
-  // Arrowhead
-  ctx.fillStyle = '#cc0000';
-  ctx.beginPath();
-  ctx.moveTo(padL, centerY);
-  ctx.lineTo(padL - 8, centerY - 4);
-  ctx.lineTo(padL - 8, centerY + 4);
+  ctx.moveTo(14, centerY - MAX_HALF_W);
+  ctx.lineTo(padL, centerY - MAX_HALF_W);
+  ctx.lineTo(padL, centerY + MAX_HALF_W);
+  ctx.lineTo(14, centerY + MAX_HALF_W);
   ctx.closePath();
   ctx.fill();
+  ctx.stroke();
 
-  // Trace penetration path through primaryPath nodes
-  let curY = centerY;
-  for (const node of res.primaryPath) {
-    const r = layerRects[node.layerIndex];
-    if (!r) continue;
-    const wPx = r.x1 - r.x0;
+  const drawSankeyNode = (node: PenetrationNode, yCenter: number) => {
+    const q = quads[node.layerIndex];
+    if (!q) return;
+    const hwIn = halfWOf(node.stateIn);
+    const hwOut = halfWOf(node.stateOut);
+    const wPx = q.x1 - q.x0;
     const frac =
       node.effectiveThicknessMm > 0
         ? Math.max(0, Math.min(1, node.depthPenetratedMm / node.effectiveThicknessMm))
         : 1;
-    const endX = r.x0 + wPx * frac;
+    const endX = q.x0 + wPx * frac;
 
     if (node.outcome === 'ricochet') {
-      // Deflected upward ricochet ray
-      ctx.strokeStyle = '#cc0000';
-      ctx.lineWidth = 2;
-      ctx.setLineDash([4, 2]);
+      // Deflected upward ribbon at plate entry
+      ctx.save();
+      ctx.fillStyle = 'rgba(204, 24, 16, 0.45)';
+      ctx.strokeStyle = '#800000';
+      ctx.setLineDash([3, 2]);
       ctx.beginPath();
-      ctx.moveTo(r.x0, curY);
-      ctx.lineTo(r.x0 - 28, curY - 40);
+      ctx.moveTo(q.x0, yCenter - hwIn);
+      ctx.lineTo(q.x0 - 26, yCenter - 40 - hwIn * 0.6);
+      ctx.lineTo(q.x0 - 26, yCenter - 40 + hwIn * 0.6);
+      ctx.lineTo(q.x0, yCenter + hwIn);
+      ctx.closePath();
+      ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#a00000';
       ctx.font = 'bold 10px Tahoma, sans-serif';
-      ctx.fillText(outcomeLabel(locale, 'ricochet'), r.x0 - 24, curY - 44);
-      break;
+      ctx.fillText(outcomeLabel(locale, 'ricochet'), q.x0 - 24, yCenter - 46);
+      ctx.restore();
+      return;
     }
 
-    ctx.strokeStyle = node.isVoid ? '#cc6600' : '#cc0000';
-    ctx.lineWidth = node.isVoid ? 1.5 : 3;
-    if (node.isVoid) ctx.setLineDash([4, 3]);
-    else ctx.setLineDash([]);
-
+    // Tapered Sankey trapezoid through this layer
+    const hwEnd = node.outcome === 'stopped' || node.outcome === 'shattered' ? 0.5 : hwOut;
+    ctx.fillStyle = node.isVoid
+      ? 'rgba(210, 110, 20, 0.35)'
+      : 'rgba(204, 24, 16, 0.68)';
+    ctx.strokeStyle = node.isVoid ? '#b35900' : '#800000';
+    ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(r.x0, curY);
-    ctx.lineTo(endX, curY);
+    ctx.moveTo(q.x0, yCenter - hwIn);
+    ctx.lineTo(endX, yCenter - hwEnd);
+    ctx.lineTo(endX, yCenter + hwEnd);
+    ctx.lineTo(q.x0, yCenter + hwIn);
+    ctx.closePath();
+    ctx.fill();
     ctx.stroke();
 
     if (node.outcome === 'stopped' || node.outcome === 'shattered') {
-      ctx.setLineDash([]);
       ctx.fillStyle = '#cc0000';
       ctx.beginPath();
-      ctx.arc(endX, curY, 4.5, 0, Math.PI * 2);
+      ctx.arc(endX, yCenter, 3.5, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = '#000000';
-      ctx.lineWidth = 1;
       ctx.stroke();
-      break;
+      return;
     }
-  }
 
-  // Exit arrow if defeated all plates
-  if (res.defeatedAll) {
-    ctx.setLineDash([]);
-    ctx.strokeStyle = '#008000';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(curX, curY);
-    ctx.lineTo(curX + 34, curY);
-    ctx.stroke();
-    ctx.fillStyle = '#008000';
-    ctx.beginPath();
-    ctx.moveTo(curX + 38, curY);
-    ctx.lineTo(curX + 30, curY - 4);
-    ctx.lineTo(curX + 30, curY + 4);
-    ctx.closePath();
-    ctx.fill();
+    // Recurse into children (supports future shatter / spall tree branching)
+    const count = node.children.length;
+    if (count === 1) {
+      drawSankeyNode(node.children[0], yCenter);
+    } else if (count > 1) {
+      const spread = 24;
+      node.children.forEach((child, idx) => {
+        const offset = ((idx / (count - 1)) - 0.5) * spread;
+        drawSankeyNode(child, yCenter + offset);
+      });
+    } else if (res.defeatedAll && node.stateOut) {
+      // Surviving residual Sankey arrow exiting the final plate
+      const exitHw = Math.max(2, hwOut);
+      const ratioPct = Math.round((destructivePotential(node.stateOut) / phi0) * 100);
+      ctx.fillStyle = 'rgba(0, 138, 0, 0.72)';
+      ctx.strokeStyle = '#005000';
+      ctx.beginPath();
+      ctx.moveTo(q.x1, yCenter - exitHw);
+      ctx.lineTo(q.x1 + 26, yCenter - exitHw);
+      ctx.lineTo(q.x1 + 26, yCenter - exitHw - 4);
+      ctx.lineTo(q.x1 + 38, yCenter);
+      ctx.lineTo(q.x1 + 26, yCenter + exitHw + 4);
+      ctx.lineTo(q.x1 + 26, yCenter + exitHw);
+      ctx.lineTo(q.x1, yCenter + exitHw);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#006400';
+      ctx.font = 'bold 10px Tahoma, sans-serif';
+      ctx.fillText(`${ratioPct}%`, q.x1 + 4, yCenter - exitHw - 6);
+    }
+  };
+
+  if (res.root) {
+    drawSankeyNode(res.root, centerY);
   }
   ctx.restore();
 }
