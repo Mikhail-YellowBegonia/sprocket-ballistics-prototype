@@ -3,7 +3,7 @@
 An open-source interactive algorithm showcase for game-oriented parametric ammunition design, 2D axial cross-section modeling, and lightweight ballistics / terminal-effects simulation. Built with modular TypeScript and Vite, bundled into a standalone single-file HTML page with zero external runtime dependencies.
 
 - **Online Demo**: [Launch Gunwright](https://mikhail-yellowbegonia.github.io/sprocket-ballistics-prototype/)
-- **Design & Modeling Overview**: [docs/tech.md (中文技术简介)](docs/tech.md)
+- **Design & Modeling Overview**: [English (docs/tech.en.md)](docs/tech.en.md) | [简体中文 (docs/tech.md)](docs/tech.md)
 
 ## Overview
 

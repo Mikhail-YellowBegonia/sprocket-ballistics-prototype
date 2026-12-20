@@ -1,4 +1,4 @@
-> This document was originally written in Simplified Chinese (`ZH_CN`). Translations and contributions are welcome.
+> **语言 / Language**: 简体中文 | [English](tech.en.md)（本文为源文档，英文版单向同步）
 
 # Gunwright 设计简介
 
