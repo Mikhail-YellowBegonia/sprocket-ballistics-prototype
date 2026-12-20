@@ -1,4 +1,4 @@
-import { t, type I18nKey, type Locale } from '../i18n';
+import { LOCALE_OPTIONS, t, type I18nKey, type Locale } from '../i18n';
 import {
   computeGeometry,
   enforceShapedChargeConstraints,
@@ -433,7 +433,12 @@ export function mountApp(root: HTMLElement): void {
         </div>
         <span class="spacer"></span>
         <button id="btn-mode-form" class="small-btn ${state.mode === 'form' ? 'active' : ''}" title="${tr('mode_form_tip')}">${tr('mode_form')}</button>
-        <button id="btn-lang" class="small-btn">${tr('btn_lang')}</button>
+        <select id="sel-lang" class="small-btn" aria-label="Language">
+          ${LOCALE_OPTIONS.map(
+            (opt) =>
+              `<option value="${opt.code}" ${state.locale === opt.code ? 'selected' : ''}>${opt.label}</option>`,
+          ).join('')}
+        </select>
       </div>
 
       <div class="toolbar">
@@ -782,10 +787,13 @@ export function mountApp(root: HTMLElement): void {
       renderFull();
     });
 
-    root.querySelector('#btn-lang')?.addEventListener('click', () => {
-      state.locale = state.locale === 'en' ? 'zh' : 'en';
-      state.statusMessage = '';
-      renderFull();
+    root.querySelector<HTMLSelectElement>('#sel-lang')?.addEventListener('change', (e) => {
+      const next = (e.target as HTMLSelectElement).value as Locale;
+      if (LOCALE_OPTIONS.some((opt) => opt.code === next) && next !== state.locale) {
+        state.locale = next;
+        state.statusMessage = '';
+        renderFull();
+      }
     });
 
     // Library controls

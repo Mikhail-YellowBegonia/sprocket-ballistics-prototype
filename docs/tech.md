@@ -1,4 +1,4 @@
-> **语言 / Language**: 简体中文 | [English](tech.en.md)（本文为源文档，英文版单向同步）
+> **语言 / Language**: 简体中文 | [繁體中文](tech.zh-TW.md) | [English](tech.en.md) | [日本語](tech.ja.md) | [한국어](tech.ko.md)（本文为源文档，其余语言单向同步）
 
 # Gunwright 设计简介
 

@@ -116,7 +116,8 @@ button:active:not(:disabled) {
   border-bottom: 1px solid #ffffff;
 }
 
-button.small-btn {
+button.small-btn,
+select.small-btn {
   padding: 1px 5px;
   font-size: 11px;
 }

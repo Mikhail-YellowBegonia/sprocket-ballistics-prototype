@@ -1,4 +1,4 @@
-> **Language**: English | [简体中文 (Source of Truth)](tech.md)
+> **Language**: [简体中文 (Source)](tech.md) | [繁體中文](tech.zh-TW.md) | English | [日本語](tech.ja.md) | [한국어](tech.ko.md)
 > This document is a one-way translation synced from [docs/tech.md](tech.md). Future edits are made to the Simplified Chinese edition first.
 
 # Gunwright — Design & Modeling Overview
